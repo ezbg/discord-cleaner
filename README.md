@@ -6,7 +6,7 @@
 
 A userscript that adds a native-looking panel right inside Discord Web.
 
-![Version](https://img.shields.io/badge/version-1.4.6-5865f2?style=flat-square)
+![Version](https://img.shields.io/badge/version-1.5.0-5865f2?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform/Discord%20Web-5865f2?style=flat-square)
 ![Language](https://img.shields.io/badge/language-JavaScript-f7df1e?style=flat-square)
 
@@ -31,14 +31,19 @@ A userscript that adds a native-looking panel right inside Discord Web.
 
 | Tab | What it does |
 |---|---|
-| 👥 **Friends** | Search, filter, sort, remove in bulk. Optionally wipe your DM history first, then auto-close the chat. |
+| 🗂 **All** | **Everything in one list**: friends, DMs, groups, servers, friend requests and blocked users. Filter by type, search, sort, and run any action per row or in bulk. |
+| 👥 **Friends** | Search, filter, sort, remove or 🚫 block in bulk. Optionally wipe your DM history first, then auto-close the chat. |
 | 👥 **Groups** | Leave group DMs silently (no notification), optionally deleting your messages first. |
-| 💬 **Not Friends** | Every DM from a non-friend. Filter by message count, clean + close in bulk. |
+| 💬 **Not Friends** | Every DM from a non-friend. Filter by message count, clean + close or 🚫 block in bulk. |
 | 🌐 **Servers** | Mute/unmute (with duration), bulk-edit notification settings, rescan state, leave servers. |
 | 📜 **History** | Log of everything you've done. Search, filter, clear. |
 
 ### Why it feels good
 
+- **Block / unblock** anyone, accept / ignore / cancel friend requests.
+- **"Clean first" option** on unfriend and block: your messages are deleted *before* the DM is closed.
+- **💾 Export**: JSON backup of friends, blocked users, requests, DMs, groups and servers before you clean up.
+- **No ghost DMs**: DMs the script opens just to count or delete messages are closed again afterwards.
 - **Native look** — same fonts, colors, hover states as Discord.
 - **Live presence** — 🟢 🟡 🔴 ⚫ refreshed every 15s on each avatar.
 - **Smart rate-limiting** — adaptive delays, no manual waiting on `429`s.
@@ -46,6 +51,17 @@ A userscript that adds a native-looking panel right inside Discord Web.
 - **Zero dependencies** — pure vanilla JS, no build step.
 
 ---
+
+<details>
+<summary>🗂 All — details</summary>
+
+**Chips:** All · 👤 Friends · 💬 DMs · 👥 Groups · 🌐 Servers · ⏳ Requests · 🚫 Blocked (with live counts)
+**Sort:** last activity · name · created · type
+**Per row (depends on type):** ↗ Open · 🧹 Clean · 👋 Unfriend · 🚫 Block · 🔓 Unblock · ✕ Close DM · ✓ Accept · ✕ Ignore · ↩ Cancel request · 🚪 Leave
+**⚡ Actions:** select anything, mixed types allowed. The menu only lists actions that apply, with how many items each one affects.
+**💾 Export:** downloads `discord-backup-<you>-<date>.json`
+
+</details>
 
 <details>
 <summary>👥 Friends — preview</summary>
@@ -102,7 +118,7 @@ Listed in your real Discord sidebar order.
 
 ![History tab](assets/preview-history.png)
 
-Every action logged: friends removed, groups left, DMs cleaned, servers left.
+Every action logged: friends removed, users blocked / unblocked, requests handled, groups left, DMs cleaned, servers left.
 Filter by type · search by name/ID · stats bar · 🗑 Clear
 
 </details>
@@ -123,7 +139,7 @@ Filter by type · search by name/ID · stats bar · 🗑 Clear
 ## ❓ FAQ
 
 **Will I get banned?**
-No — it uses Discord's own API with normal rate limits (auto-retry on `429`). Still, use it responsibly: bulk actions are permanent.
+Automating a user account is against Discord's Terms of Service, so the risk is never zero. The script uses Discord's own API with human-like pacing and backs off on every `429`, which keeps it low in practice. Avoid blocking or unfriending hundreds of people in one go. Bulk actions are permanent.
 
 **Where is my data stored?**
 - Preferences → `localStorage`
@@ -131,7 +147,7 @@ No — it uses Discord's own API with normal rate limits (auto-retry on `429`). 
 - Server settings cache → `localStorage`
 
 **Can I undo?**
-No. Removing a friend, leaving a group/server, or deleting messages is **permanent**.
+Blocking can be undone (🔓 Unblock in the All tab). Removing a friend, leaving a group/server, or deleting messages is **permanent**, so hit 💾 Export first.
 
 **Why are server mute states sometimes wrong at first?**
 Discord's webpack store is obfuscated. The script reads real values via the API, caches them, and offers a **🔄 Rescan**.
