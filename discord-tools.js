@@ -1,6 +1,7 @@
 // ============================================================
-//  Discord Tools — v1.4.6
-//  ✨ Fix: CORS on Canary/PTB + Webpack false positive (i18n)
+//  Discord Tools — v1.5.0
+//  ✨ New: "All" tab (everything in one place), block / unblock,
+//         friend requests, bulk action menu, JSON backup export
 // ============================================================
 window.__dt_run = async () => {
   document.getElementById('__dt_box')?.remove();
@@ -190,8 +191,14 @@ window.__dt_run = async () => {
   const ME = await rMe.json();
   setLoadingStep('Loading your friends list', 55); await sleep(80);
 
-  let friends = (await rRel.json()).filter(r => r.type === 1).map(r => ({ id: r.id, user: r.user, since: r.since ? new Date(r.since) : null, created: createdAt(r.id) }));
+  // Relationship types: 1 = friend, 2 = blocked, 3 = incoming request, 4 = outgoing request
+  const relsRaw = await rRel.json();
+  const toRel = r => ({ id: r.id, user: r.user, since: r.since ? new Date(r.since) : null, created: createdAt(r.id) });
+  let friends = relsRaw.filter(r => r.type === 1).map(toRel);
+  let blocked = relsRaw.filter(r => r.type === 2).map(toRel);
+  let pending = relsRaw.filter(r => r.type === 3 || r.type === 4).map(r => ({ ...toRel(r), incoming: r.type === 3 }));
   const friendIds = new Set(friends.map(f => f.id));
+  const isBlocked = id => blocked.some(b => b.id === id);
 
   setLoadingStep('Reading your conversations', 65); await sleep(80);
   const channels = await rCh.json();
@@ -270,7 +277,7 @@ window.__dt_run = async () => {
 
   function badgesForFriend(f) { const out = []; if (isNewAccount(f)) out.push({ icon: '🆕', label: 'New account', color: '#5865f2' }); if (isNoAvatar(f)) out.push({ icon: '👻', label: 'No avatar', color: '#b5bac1' }); if (isFreshFriend(f)) out.push({ icon: '🌱', label: '< 7 days', color: '#23a55a' }); if (isLongTimeFriend(f)) out.push({ icon: '⏳', label: '> 1 year', color: '#faa61a' }); return out; }
   function badgesForGroup(g) { const out = []; if (g.solo) out.push({ icon: '👤', label: 'Solo', color: '#faa61a' }); if (isNewGroup(g)) out.push({ icon: '🆕', label: 'New', color: '#5865f2' }); if (isOldGroup(g)) out.push({ icon: '⏳', label: 'Old', color: '#b5bac1' }); if (isInactive(g)) out.push({ icon: '💤', label: 'Inactive', color: '#949ba4' }); return out; }
-  function badgesForNotFriend(nf) { const out = []; const u = nf.user; if ((Date.now() - createdAt(u.id).getTime()) < 30 * DAY) out.push({ icon: '🆕', label: 'New', color: '#5865f2' }); if (!u.avatar) out.push({ icon: '👻', label: 'No avatar', color: '#b5bac1' }); if (nf.count > 0) out.push({ icon: '💬', label: `${nf.count} msg`, color: '#5865f2' }); else if (nf.count === 0 && !nf.anyMessage) out.push({ icon: '📭', label: 'Empty', color: '#949ba4' }); else if (nf.count === 0) out.push({ icon: '💤', label: 'No reply', color: '#949ba4' }); return out; }
+  function badgesForNotFriend(nf) { const out = []; const u = nf.user; if ((Date.now() - createdAt(u.id).getTime()) < 30 * DAY) out.push({ icon: '🆕', label: 'New', color: '#5865f2' }); if (!u.avatar) out.push({ icon: '👻', label: 'No avatar', color: '#b5bac1' }); if (isBlocked(u.id)) out.push({ icon: '🚫', label: 'Blocked', color: '#da373c' }); if (nf.count > 0) out.push({ icon: '💬', label: `${nf.count} msg`, color: '#5865f2' }); else if (nf.count === 0 && !nf.anyMessage) out.push({ icon: '📭', label: 'Empty', color: '#949ba4' }); else if (nf.count === 0) out.push({ icon: '💤', label: 'No reply', color: '#949ba4' }); return out; }
   function badgesForServer(s) { const out = []; if (s.owner) out.push({ icon: '👑', label: 'Owned', color: '#faa61a' }); if (s.muted) out.push({ icon: '🔕', label: 'Muted', color: '#da373c' }); if (s.notifications === 1) out.push({ icon: '📢', label: '@mentions', color: '#5865f2' }); if (s.notifications === 2) out.push({ icon: '🔕', label: 'Nothing', color: '#da373c' }); if (s.suppressEveryone) out.push({ icon: '@', label: '@everyone', color: '#949ba4' }); if (isNewServer(s)) out.push({ icon: '🆕', label: 'Recent', color: '#5865f2' }); if (isOldServer(s)) out.push({ icon: '⏳', label: 'Old', color: '#b5bac1' }); return out; }
 
   let _flux = null, _fluxTried = false;
@@ -305,7 +312,11 @@ window.__dt_run = async () => {
   function navigateToChannel(channelId) { const path = `/channels/@me/${channelId}`; if (location.pathname === path) return; window.history.pushState({}, '', path); window.dispatchEvent(new PopStateEvent('popstate', { state: {} })); }
   function navigateToGuild(guildId) { const path = `/channels/${guildId}`; if (location.pathname.startsWith(path)) return; window.history.pushState({}, '', path); window.dispatchEvent(new PopStateEvent('popstate', { state: {} })); }
 
-  async function resolveDMChannel(userId) { let id = dmChannelByUserId.get(userId); if (id) return id; try { const r = await apiFetch(`${BASE}/users/@me/channels`, { method: 'POST', body: JSON.stringify({ recipient_id: userId }) }); if (r.ok) { const ch = await r.json(); dmChannelByUserId.set(userId, ch.id); return ch.id; } } catch {} return null; }
+  // DMs that the script had to open itself (to count / delete messages). They get closed again
+  // afterwards so the user's DM list doesn't fill up with conversations they never opened.
+  const tempChannels = new Map();
+  async function resolveDMChannel(userId, temp = false) { let id = dmChannelByUserId.get(userId); if (id) { if (!temp) tempChannels.delete(userId); return id; } try { const r = await apiFetch(`${BASE}/users/@me/channels`, { method: 'POST', body: JSON.stringify({ recipient_id: userId }) }); if (r.ok) { const ch = await r.json(); dmChannelByUserId.set(userId, ch.id); if (temp) tempChannels.set(userId, ch.id); return ch.id; } } catch {} return null; }
+  async function cleanupTempChannels() { for (const [uid, ch] of [...tempChannels]) { tempChannels.delete(uid); if (dmChannelByUserId.get(uid) !== ch) continue; if (await closeDMChannel(ch)) dmChannelByUserId.delete(uid); } }
   async function closeDMChannel(channelId) { if (!channelId) return false; try { const r = await apiFetch(`${BASE}/channels/${channelId}`, { method: 'DELETE' }); if (r.ok || r.status === 404) return true; } catch {} return false; }
   async function openDM(userId) { let channelId = await resolveDMChannel(userId); if (!channelId) { window.open(`discord://-/users/${userId}`); return false; } navigateToChannel(channelId); return true; }
 
@@ -339,9 +350,12 @@ window.__dt_run = async () => {
     return { ...res, total: msgs.length };
   }
 
-  async function removeFriendAPI(id, onWait) { const r = await apiFetch(`${BASE}/users/@me/relationships/${id}`, { method: 'DELETE' }, onWait); return r.status === 204 || r.status === 200; }
+  // DELETE on a relationship = unfriend / unblock / ignore or cancel a request
+  async function removeFriendAPI(id, onWait) { const r = await apiFetch(`${BASE}/users/@me/relationships/${id}`, { method: 'DELETE' }, onWait); return r.status === 204 || r.status === 200 || r.status === 404; }
+  async function blockUserAPI(id, onWait) { const r = await apiFetch(`${BASE}/users/@me/relationships/${id}`, { method: 'PUT', body: JSON.stringify({ type: 2 }) }, onWait); return r.ok; }
+  async function acceptRequestAPI(id, onWait) { const r = await apiFetch(`${BASE}/users/@me/relationships/${id}`, { method: 'PUT', body: JSON.stringify({}) }, onWait); return r.ok; }
   async function leaveGroupAPI(group, silent = true) { const r = await apiFetch(`${BASE}/channels/${group.id}${silent ? '?silent=true' : ''}`, { method: "DELETE" }); return r.status === 200 || r.status === 204 || r.status === 404; }
-async function leaveGuildAPI(guildId) {
+async function leaveGuildAPI(guildId, attempt = 0) {
   try {
     // On crée des headers spécifiques SANS le Content-Type pour cette requête DELETE
     const deleteHeaders = { Authorization: TOKEN };
@@ -356,12 +370,12 @@ async function leaveGuildAPI(guildId) {
     if (r.status === 204 || r.ok) return { success: true };
     
     // Gestion du rate limit (429) manuelle si besoin
-    if (r.status === 429) {
+    if (r.status === 429 && attempt < 6) {
         const body = await r.json().catch(() => ({}));
         const waitMs = Math.ceil((body.retry_after ?? 1) * 1000 + 400);
         await sleep(waitMs);
-        // On retente une fois après l'attente
-        return await leaveGuildAPI(guildId); 
+        // On retente après l'attente (max 6 fois, avant c'était une récursion sans limite)
+        return await leaveGuildAPI(guildId, attempt + 1);
     }
 
     const body = await r.json().catch(() => ({}));
@@ -442,6 +456,9 @@ async function leaveGuildAPI(guildId) {
       leave: { icon: '🚪', title: 'Leaving groups', noun: 'Left', word: 'group', done: 'left', color: '#da373c' },
       server: { icon: '🌐', title: 'Leaving servers', noun: 'Left', word: 'server', done: 'left', color: '#da373c' },
       clean: { icon: '🧹', title: 'Deleting messages', noun: 'Deleted', word: 'message', done: 'deleted', color: '#5865f2' },
+      block: { icon: '🚫', title: 'Blocking users', noun: 'Blocked', word: 'user', done: 'blocked', color: '#da373c' },
+      leaveAny: { icon: '🚪', title: 'Leaving', noun: 'Left', word: 'item', done: 'left', color: '#da373c' },
+      action: { icon: '⚡', title: 'Processing', noun: 'Done', word: 'item', done: 'processed', color: '#5865f2' },
     };
     footbar.classList.add('visible');
     let cancelBtn = document.getElementById('__dt_cancel');
@@ -538,6 +555,11 @@ async function leaveGuildAPI(guildId) {
     .dt-hist-tag.green { background:rgba(35,165,90,.12); color:#57f287; border-color:rgba(35,165,90,.3); } .dt-hist-tag.orange { background:rgba(250,166,26,.12); color:#faa61a; border-color:rgba(250,166,26,.3); } .dt-hist-tag.grey { background:rgba(181,186,193,.1); color:#b5bac1; border-color:rgba(181,186,193,.25); }
     .dt-hist-tag.friend { background:rgba(218,55,60,.12); color:#ff8189; border-color:rgba(218,55,60,.3); } .dt-hist-tag.group { background:rgba(88,101,242,.12); color:#8891ff; border-color:rgba(88,101,242,.3); } .dt-hist-tag.notfriend { background:rgba(35,165,90,.12); color:#57f287; border-color:rgba(35,165,90,.3); } .dt-hist-tag.server { background:rgba(88,101,242,.12); color:#8891ff; border-color:rgba(88,101,242,.3); }
     .dt-hist-date { font-size:10px; color:#6d6f78; margin-top:3px; } #__dt_box .dt-hrow { cursor:default; }
+    .dt-kind { font-size:10px; font-weight:700; padding:1px 6px; border-radius:4px; border:1px solid; white-space:nowrap; line-height:1.5; }
+    .dt-ab { background:transparent; border:1px solid #4e5058; color:#b5bac1; font-size:12px; padding:4px 7px; border-radius:4px; cursor:pointer; font-weight:600; transition:all .12s; font-family:inherit; min-width:30px; display:inline-flex; align-items:center; justify-content:center; white-space:nowrap; }
+    .dt-ab:hover { border-color:#5865f2; color:#fff; } .dt-ab.ok:hover { border-color:#23a55a; color:#23a55a; background:rgba(35,165,90,.08); } .dt-ab.danger:hover { border-color:#da373c; color:#da373c; background:rgba(218,55,60,.08); }
+    .dt-ab.armed, .dt-ab.armed:hover { background:#da373c; border-color:#da373c; color:#fff; } .dt-ab.loading { opacity:.6; cursor:wait; }
+    .dt-cc { font-weight:700; opacity:.6; margin-left:3px; } .dt-chip.active .dt-cc { opacity:.9; }
     .dt-list::-webkit-scrollbar { width: 6px; } .dt-list::-webkit-scrollbar-track { background: transparent; } .dt-list::-webkit-scrollbar-thumb { background: #5865f2; border-radius: 99px; cursor: pointer; } .dt-list::-webkit-scrollbar-thumb:hover { background: #4752c4; }
   `;
   document.head.append(style);
@@ -573,6 +595,7 @@ async function leaveGuildAPI(guildId) {
       <svg class="dt-logo" viewBox="0 0 127.14 96.36" fill="currentColor" aria-hidden="true"><path d="M107.7,8.07A105.15,105.15,0,0,0,81.47,0a72.06,72.06,0,0,0-3.36,6.83A97.68,97.68,0,0,0,49,6.83,72.37,72.37,0,0,0,45.64,0,105.89,105.89,0,0,0,19.39,8.09C2.79,32.65-1.71,56.6.54,80.21h0A105.73,105.73,0,0,0,32.71,96.36,77.7,77.7,0,0,0,39.6,85.25a68.42,68.42,0,0,1-10.85-5.18c.91-.66,1.8-1.34,2.66-2a75.57,75.57,0,0,0,64.32,0c.87.71,1.76,1.39,2.66,2a68.68,68.68,0,0,1-10.87,5.19,77,77,0,0,0,6.89,11.1A105.25,105.25,0,0,0,126.6,80.22h0C129.24,52.84,122.09,29.11,107.7,8.07ZM42.45,65.69C36.18,65.69,31,60,31,53s5-12.74,11.43-12.74S54,46,53.89,53,48.84,65.69,42.45,65.69Zm42.24,0C78.41,65.69,73.25,60,73.25,53s5-12.74,11.44-12.74S96.23,46,96.12,53,91.08,65.69,84.69,65.69Z"/></svg>
       <div class="dt-title">Discord Tools</div>
       <div class="dt-tabs">
+        <button class="dt-tab" data-tab="all">🗂 All <span class="dt-tabcount" id="dt-acount">…</span></button>
         <button class="dt-tab active" data-tab="friends">👥 Friends <span class="dt-tabcount" id="dt-fcount">${friends.length}</span></button>
         <button class="dt-tab" data-tab="groups">👥 Groups <span class="dt-tabcount" id="dt-gcount">${groups.length}</span></button>
         <button class="dt-tab" data-tab="notfriends">💬 Not Friends <span class="dt-tabcount" id="dt-ncount">${notFriends.length}</span></button>
@@ -582,6 +605,19 @@ async function leaveGuildAPI(guildId) {
       <button class="dt-x" title="Close">✕</button>
     </div>
     <div class="dt-body">
+      <div class="dt-panel" data-panel="all">
+        <div class="dt-bar">
+          <input id="dt-a-q" placeholder="🔍 Search name / username / ID / group member" style="flex:1;min-width:150px">
+          <select id="dt-a-sort" title="Sort by"><option value="activity">Last activity</option><option value="name">Name</option><option value="created">Created</option><option value="type">Type</option></select>
+          <button class="dt-btn" id="dt-a-dir" style="min-width:32px;font-size:14px;padding:4px 8px">↓</button>
+          <button class="dt-btn" id="dt-a-export" title="Download a JSON backup of your friends, blocked users, requests, DMs, groups and servers">💾 Export</button>
+        </div>
+        <div class="dt-chips" id="dt-a-chips">
+          <button class="dt-chip" data-chip="all">All<span class="dt-cc" data-cc="all"></span></button><button class="dt-chip" data-chip="friend">👤 Friends<span class="dt-cc" data-cc="friend"></span></button><button class="dt-chip" data-chip="dm">💬 DMs<span class="dt-cc" data-cc="dm"></span></button><button class="dt-chip" data-chip="group">👥 Groups<span class="dt-cc" data-cc="group"></span></button><button class="dt-chip" data-chip="server">🌐 Servers<span class="dt-cc" data-cc="server"></span></button><button class="dt-chip" data-chip="pending">⏳ Requests<span class="dt-cc" data-cc="pending"></span></button><button class="dt-chip" data-chip="blocked">🚫 Blocked<span class="dt-cc" data-cc="blocked"></span></button>
+          <label class="dt-selall-label"><input type="checkbox" id="dt-a-selall" class="dt-cb" style="width:14px;height:14px"> <span>Select all</span></label>
+        </div>
+        <div class="dt-list" id="dt-a-list"></div>
+      </div>
       <div class="dt-panel active" data-panel="friends">
         <div class="dt-bar">
           <input id="dt-f-q" placeholder="🔍 Search username / ID" style="flex:1;min-width:150px">
@@ -642,7 +678,7 @@ async function leaveGuildAPI(guildId) {
       <div class="dt-panel" data-panel="history">
         <div class="dt-bar">
           <input id="dt-hq" placeholder="🔍 Search in history" style="flex:1;min-width:150px">
-          <select id="dt-hfilter" title="Filter by type"><option value="all">All types</option><option value="friend">👤 Friends</option><option value="group">👥 Groups</option><option value="notfriend">💬 Not-friends</option><option value="server">🌐 Servers</option></select>
+          <select id="dt-hfilter" title="Filter by type"><option value="all">All types</option><option value="friend">👤 Friends</option><option value="group">👥 Groups</option><option value="notfriend">💬 Not-friends</option><option value="server">🌐 Servers</option><option value="block">🚫 Blocked</option><option value="unblock">🔓 Unblocked</option><option value="request">⏳ Requests</option><option value="clean">🧹 Cleaned</option></select>
           <span id="dt-hstats" style="font-size:11px;color:#949ba4"></span>
           <button class="dt-btn red" id="dt-hclear" title="Clear all history">🗑 Clear</button>
         </div>
@@ -655,6 +691,7 @@ async function leaveGuildAPI(guildId) {
       <button class="dt-btn blue" id="dt-s-bulk-settings" style="display:none">⚙️️ Bulk Settings</button>
       <button class="dt-btn blue" id="dt-s-mute-all" style="display:none">🔕 Mute</button>
       <button class="dt-btn" id="dt-s-unmute-all" style="display:none">🔔 Unmute</button>
+      <button class="dt-btn red" id="dt-block-sel" style="display:none" disabled>🚫 Block (0)</button>
       <button class="dt-btn red" id="dt-del" disabled>🗑 Remove selected</button>
       <div class="dt-footbar" id="dt-footbar"><div></div></div>
       <div class="dt-clean-label" id="dt-clean-label" style="display:none">🧹 <span id="dt-clean-name"></span> — <span id="dt-clean-counter">0/0</span> messages</div>
@@ -663,12 +700,15 @@ async function leaveGuildAPI(guildId) {
   document.body.append(box);
 
   const $ = id => box.querySelector('#' + id);
-  const VALID_TABS = ['friends', 'groups', 'notfriends', 'servers', 'history'];
-  let busy = false, activeTab = VALID_TABS.includes(prefs.activeTab) ? prefs.activeTab : 'friends';
+  const VALID_TABS = ['all', 'friends', 'groups', 'notfriends', 'servers', 'history'];
+  let busy = false, activeTab = VALID_TABS.includes(prefs.activeTab) ? prefs.activeTab : 'all';
+  let activeChipAll = prefs.chipAll || 'all', sortDirAll = prefs.dirAll === 'asc' ? 'asc' : 'desc';
   let visibleFriends = [], visibleGroups = [], visibleNotFriends = [], visibleServers = [];
   let sortDirFriend = prefs.dirFriend === 'asc' ? 'asc' : 'desc', sortDirGroup = prefs.dirGroup === 'asc' ? 'asc' : 'desc', sortDirNotFriends = prefs.dirNotFriends === 'asc' ? 'asc' : 'desc', sortDirServer = prefs.dirServer === 'asc' ? 'asc' : 'desc';
   let activeChipFriend = prefs.chipFriend || 'all', statusFilterFriend = prefs.statusFilterFriend || 'online', activeChipGroup = prefs.chipGroup || 'all', activeChipNotFriends = prefs.chipNotFriends || 'all', statusFilterNotFriends = prefs.statusFilterNotFriends || 'online', notFriendsMsgMode = prefs.notFriendsMsgMode || 'with', activeChipServer = prefs.chipServer || 'all';
 
+  const blockSelBtn = $('dt-block-sel'), aListEl = $('dt-a-list');
+  $('dt-a-sort').value = prefs.sortAll || 'activity';
   const statusEl = $('dt-status'), delBtn = $('dt-del'), silentCb = $('dt-silent'), silentWrap = $('dt-silent-wrap'), footEl = $('dt-foot');
   const footbar = $('dt-footbar'), footbarFill = footbar.firstElementChild;
   const footbarClean = $('dt-footbar-clean'), footbarCleanFill = footbarClean.firstElementChild;
@@ -702,7 +742,7 @@ async function leaveGuildAPI(guildId) {
   };
   initChipState();
 
-  const saveCurrentPrefs = () => savePrefs({ sortFriend: $('dt-f-sort').value, dirFriend: sortDirFriend, avFriend: $('dt-f-av').value, fromFriend: $('dt-f-from').value, toFriend: $('dt-f-to').value, chipFriend: activeChipFriend, statusFilterFriend, sortGroup: $('dt-g-sort').value, dirGroup: sortDirGroup, icGroup: $('dt-g-ic').value, fromGroup: $('dt-g-from').value, toGroup: $('dt-g-to').value, chipGroup: activeChipGroup, sortNotFriends: $('dt-n-sort').value, dirNotFriends: sortDirNotFriends, chipNotFriends: activeChipNotFriends, statusFilterNotFriends, notFriendsMsgMode, sortServer: $('dt-s-sort').value, dirServer: sortDirServer, chipServer: activeChipServer, activeTab });
+  const saveCurrentPrefs = () => savePrefs({ sortFriend: $('dt-f-sort').value, dirFriend: sortDirFriend, avFriend: $('dt-f-av').value, fromFriend: $('dt-f-from').value, toFriend: $('dt-f-to').value, chipFriend: activeChipFriend, statusFilterFriend, sortGroup: $('dt-g-sort').value, dirGroup: sortDirGroup, icGroup: $('dt-g-ic').value, fromGroup: $('dt-g-from').value, toGroup: $('dt-g-to').value, chipGroup: activeChipGroup, sortNotFriends: $('dt-n-sort').value, dirNotFriends: sortDirNotFriends, chipNotFriends: activeChipNotFriends, statusFilterNotFriends, notFriendsMsgMode, sortServer: $('dt-s-sort').value, dirServer: sortDirServer, chipServer: activeChipServer, sortAll: $('dt-a-sort').value, dirAll: sortDirAll, chipAll: activeChipAll, activeTab });
 
   const head = box.querySelector('.dt-head'); let drag = null;
   head.addEventListener('mousedown', e => { if (e.target.closest('.dt-x, .dt-min, .dt-tab')) return; const r = box.getBoundingClientRect(); drag = { dx: e.clientX - r.left, dy: e.clientY - r.top }; head.style.cursor = 'grabbing'; e.preventDefault(); });
@@ -721,16 +761,18 @@ async function leaveGuildAPI(guildId) {
     box.querySelectorAll('.dt-tab').forEach(x => x.classList.toggle('active', x.dataset.tab === activeTab));
     box.querySelectorAll('.dt-panel').forEach(p => p.classList.toggle('active', p.dataset.panel === activeTab));
     footEl.style.display = activeTab === 'history' ? 'none' : '';
-    silentWrap.style.display = activeTab === 'groups' ? 'flex' : 'none';
+    silentWrap.style.display = (activeTab === 'groups' || activeTab === 'all') ? 'flex' : 'none';
+    blockSelBtn.style.display = (activeTab === 'friends' || activeTab === 'notfriends') ? '' : 'none';
     $('dt-s-bulk-settings').style.display = activeTab === 'servers' ? '' : 'none';
     $('dt-s-mute-all').style.display = activeTab === 'servers' ? '' : 'none';
     $('dt-s-unmute-all').style.display = activeTab === 'servers' ? '' : 'none';
-    if (activeTab === 'friends') { delBtn.textContent = `🗑 Remove selected (${selectedFriends.size})`; delBtn.disabled = busy || selectedFriends.size === 0; statusEl.textContent = `${visibleFriends.length} shown / ${friends.length} friend(s) · ${selectedFriends.size} selected`; }
+    if (activeTab === 'all') { updateAllFooter(); }
+    else if (activeTab === 'friends') { blockSelBtn.textContent = `🚫 Block (${selectedFriends.size})`; blockSelBtn.disabled = busy || selectedFriends.size === 0; delBtn.textContent = `🗑 Remove selected (${selectedFriends.size})`; delBtn.disabled = busy || selectedFriends.size === 0; statusEl.textContent = `${visibleFriends.length} shown / ${friends.length} friend(s) · ${selectedFriends.size} selected`; }
     else if (activeTab === 'groups') { delBtn.textContent = `🚪 Leave selected (${selectedGroups.size})`; delBtn.disabled = busy || selectedGroups.size === 0; const solo = groups.filter(g => g.solo).length; statusEl.textContent = `${visibleGroups.length} shown / ${groups.length} group(s)${solo ? ` (${solo} solo)` : ''} · ${selectedGroups.size} selected`; }
-    else if (activeTab === 'notfriends') { delBtn.textContent = `🧹 Clean + close (${selectedNotFriends.size})`; delBtn.disabled = busy || selectedNotFriends.size === 0; statusEl.textContent = `${visibleNotFriends.length} shown / ${notFriends.length} non-friend DM(s) · ${selectedNotFriends.size} selected`; }
+    else if (activeTab === 'notfriends') { blockSelBtn.textContent = `🚫 Block (${selectedNotFriends.size})`; blockSelBtn.disabled = busy || selectedNotFriends.size === 0; delBtn.textContent = `🧹 Clean + close (${selectedNotFriends.size})`; delBtn.disabled = busy || selectedNotFriends.size === 0; statusEl.textContent = `${visibleNotFriends.length} shown / ${notFriends.length} non-friend DM(s) · ${selectedNotFriends.size} selected`; }
     else if (activeTab === 'servers') { delBtn.textContent = `🚪 Leave selected (${selectedServers.size})`; delBtn.disabled = busy || selectedServers.size === 0; const owned = servers.filter(s => s.owner).length; statusEl.textContent = `${visibleServers.length} shown / ${servers.length} server(s)${owned ? ` (${owned} owned)` : ''} · ${selectedServers.size} selected`; }
   };
-  box.querySelectorAll('.dt-tab').forEach(t => { t.onclick = () => { activeTab = t.dataset.tab; applyTab(); if (activeTab === 'friends') renderFriends(); else if (activeTab === 'groups') renderGroups(); else if (activeTab === 'notfriends') ensureNotFriendsScanned(); else if (activeTab === 'servers') renderServers(); else renderHistory(); saveCurrentPrefs(); }; });
+  box.querySelectorAll('.dt-tab').forEach(t => { t.onclick = () => { activeTab = t.dataset.tab; applyTab(); if (activeTab === 'all') renderAll(true); else if (activeTab === 'friends') renderFriends(); else if (activeTab === 'groups') renderGroups(); else if (activeTab === 'notfriends') ensureNotFriendsScanned(); else if (activeTab === 'servers') renderServers(); else renderHistory(); saveCurrentPrefs(); }; });
 
   // ════════════════════════════════════════════════════════
   //  FRIENDS TAB
@@ -774,6 +816,7 @@ async function leaveGuildAPI(guildId) {
       <div class="dt-actions">
         <button class="dt-dm" title="Open DM"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="7" y1="17" x2="17" y2="7"/><polyline points="7 7 17 7 17 17"/></svg></button>
         <button class="dt-cl" title="Clean your messages (click twice)">🧹 Clean</button>
+        <button class="dt-ab danger dt-bk" title="Block">🚫</button>
         <button class="dt-rm" title="Remove friend (click twice)">🗑 Remove</button>
       </div>
     </div>`;
@@ -789,6 +832,7 @@ async function leaveGuildAPI(guildId) {
     if (activeTab === 'friends') { 
       delBtn.disabled = busy || selectedFriends.size === 0; 
       delBtn.textContent = `🗑 Remove selected (${selectedFriends.size})`; 
+      blockSelBtn.disabled = busy || selectedFriends.size === 0; blockSelBtn.textContent = `🚫 Block (${selectedFriends.size})`;
       if (!msg) statusEl.style.color = ''; // 👈 AJOUT ICI
       statusEl.textContent = msg ?? `${visibleFriends.length} shown / ${friends.length} friend(s) · ${selectedFriends.size} selected`; 
       if (msg) { clearTimeout(window._dt_toast_timer); window._dt_toast_timer = setTimeout(() => { if (activeTab === 'friends') updateFriendFooter(); }, 4000); }
@@ -797,7 +841,7 @@ async function leaveGuildAPI(guildId) {
   let _lastFriendsHash = '';
   const renderFriends = (force = false) => { visibleFriends = getVisibleFriends(); const hash = visibleFriends.map(f => f.id + ':' + (selectedFriends.has(f.id) ? '1' : '0')).join(','); if (!force && hash === _lastFriendsHash) { updateFriendFooter(); refreshStatusDots(); return; } _lastFriendsHash = hash; fListEl.innerHTML = visibleFriends.length ? visibleFriends.map(friendRowHtml).join('') : `<div class="dt-empty">No friends match the filters.</div>`; updateFriendFooter(); refreshStatusDots(); };
 
-  async function cleanDMWithFriend(friend, progress) { const channelId = await resolveDMChannel(friend.id); if (!channelId) return { deleted: 0, total: 0, errors: 0, skipped: true, cancelled: false }; return await cleanChannelMessages({ id: channelId }, progress, displayName(friend.user)); }
+  async function cleanDMWithFriend(friend, progress) { const channelId = await resolveDMChannel(friend.id, true); if (!channelId) return { deleted: 0, total: 0, errors: 0, skipped: true, cancelled: false }; return await cleanChannelMessages({ id: channelId }, progress, displayName(friend.user)); }
   async function askFriendChoice({ count, totalMsgCount, individualName }) {
     const hasMessages = totalMsgCount === undefined ? count > 0 : totalMsgCount > 0;
     const title = individualName ? `Remove ${esc(individualName)}?` : `Remove ${count} friend${count > 1 ? 's' : ''}?`;
@@ -809,13 +853,13 @@ async function leaveGuildAPI(guildId) {
   async function removeOneFriend(id, btn, row) {
     if (busy) return; const f = friends.find(x => x.id === id); if (!f) return; const name = displayName(f.user); busy = true;
     if (btn) { btn.classList.add('loading'); btn.textContent = '…'; } statusEl.textContent = `🔍 Checking messages with ${name}…`;
-    let channelId = null; try { channelId = await resolveDMChannel(id); } catch {} let msgCount = 0; if (channelId) msgCount = await quickCountMyMessages(channelId);
+    let channelId = null; try { channelId = await resolveDMChannel(id, true); } catch {} let msgCount = 0; if (channelId) msgCount = await quickCountMyMessages(channelId);
     if (!box.isConnected) { busy = false; return; } const action = await askFriendChoice({ count: msgCount, individualName: name });
     if (btn) { btn.classList.remove('loading'); btn.textContent = '🗑 Remove'; } busy = false;
-    if (!box.isConnected || action === 'cancel') { updateFriendFooter(); return; } busy = true; if (btn) { btn.classList.add('loading'); btn.textContent = '…'; }
+    if (!box.isConnected || action === 'cancel') { await cleanupTempChannels(); updateFriendFooter(); return; } busy = true; if (btn) { btn.classList.add('loading'); btn.textContent = '…'; }
     let dmResult = null; if (action === 'clean') { statusEl.textContent = `🧹 Cleaning DM with ${name}…`; const progress = createProgressOverlay('clean'); try { dmResult = await cleanDMWithFriend(f, progress); } catch {} progress.finish(dmResult?.deleted ?? 0, dmResult?.total ?? 0, dmResult?.errors ?? 0, dmResult?.cancelled ?? false); }
     let abortRemove = false; if (dmResult?.cancelled) { abortRemove = true; } else if (dmResult && dmResult.errors > 0) { const choice = await choiceDialog({ title: `Errors deleting`, message: `<b>${dmResult.errors}</b> errors. Still remove?`, choices: [{ label: '❌ Keep friend', value: 'keep' }, { label: '🗑 Remove anyway', value: 'remove', danger: true }] }); if (choice !== 'remove') abortRemove = true; }
-    if (abortRemove) { busy = false; if (btn) { btn.classList.remove('loading'); btn.textContent = '🗑 Remove'; } if (box.isConnected) updateFriendFooter(); return; }
+    if (abortRemove) { await cleanupTempChannels(); busy = false; if (btn) { btn.classList.remove('loading'); btn.textContent = '🗑 Remove'; } if (box.isConnected) updateFriendFooter(); return; }
     statusEl.textContent = `🗑 Removing ${name}…`; let removed = false; try { removed = await removeFriendAPI(id, ({ waitMs, attempt, max }) => statusEl.textContent = `🐢 Rate limited — retry ${attempt}/${max} in ${(waitMs/1000).toFixed(1)}s`); } catch {}
     if (!box.isConnected) { busy = false; return; }
     if (removed) {
@@ -838,6 +882,7 @@ async function leaveGuildAPI(guildId) {
   fListEl.addEventListener('click', async e => {
     const row = e.target.closest('.dt-row'); if (!row) return; const id = row.dataset.id;
     if (e.target.closest('.dt-av, .dt-name')) { openProfile(id); return; }
+    const bkBtn = e.target.closest('.dt-bk'); if (bkBtn) { e.stopPropagation(); const en = entryForUser(id); if (en) await singleAction(en, 'block', bkBtn); return; }
     const dmBtn = e.target.closest('.dt-dm'); if (dmBtn) { e.stopPropagation(); if (dmBtn.classList.contains('loading')) return; dmBtn.classList.add('loading'); try { await openDM(id); } catch {} setTimeout(() => { if (dmBtn.isConnected) dmBtn.classList.remove('loading'); }, 400); return; }
     const clBtn = e.target.closest('.dt-cl'); if (clBtn) { e.stopPropagation(); if (clBtn.classList.contains('loading')) return; if (!clBtn.dataset.armed) { clBtn.dataset.armed = '1'; clBtn.classList.add('armed'); clBtn.textContent = '⚠ sure?'; clBtn._timer = setTimeout(() => { if (!clBtn.isConnected) return; delete clBtn.dataset.armed; clBtn.classList.remove('armed'); clBtn.textContent = '🧹 Clean'; }, 3000); return; } clearTimeout(clBtn._timer); delete clBtn.dataset.armed; clBtn.classList.remove('armed'); clBtn.textContent = '🧹 Clean'; await cleanOneFriendDM(id, clBtn); return; }
     const rmBtn = e.target.closest('.dt-rm'); if (rmBtn) { e.stopPropagation(); if (rmBtn.classList.contains('loading') || rmBtn.classList.contains('err')) return; if (!rmBtn.dataset.armed) { rmBtn.dataset.armed = '1'; rmBtn.classList.add('armed'); rmBtn.textContent = '⚠ sure?'; rmBtn._timer = setTimeout(() => { if (!rmBtn.isConnected) return; delete rmBtn.dataset.armed; rmBtn.classList.remove('armed'); rmBtn.textContent = '🗑 Remove'; }, 3000); return; } clearTimeout(rmBtn._timer); delete rmBtn.dataset.armed; rmBtn.classList.remove('armed'); rmBtn.textContent = '🗑 Remove'; await removeOneFriend(id, rmBtn, row); return; }
@@ -939,7 +984,7 @@ async function leaveGuildAPI(guildId) {
   };
   const notFriendRowHtml = n => {
     const u = n.user; const badges = badgesForNotFriend(n).map(b => `<span class="dt-badge" title="${esc(b.label)}" style="color:${b.color};background:${b.color}20;border:1px solid ${b.color}55">${b.icon}</span>`).join(''); const countTxt = n.count < 0 ? '…' : n.count;
-    return `<div class="dt-row ${selectedNotFriends.has(n.id) ? 'sel' : ''}" data-id="${n.id}"><input type="checkbox" class="dt-cb" ${selectedNotFriends.has(n.id) ? 'checked' : ''}>${avatarWithStatus(u, 40)}<div class="dt-info"><div class="dt-name" title="View profile">${esc(displayName(u))}<span>@${esc(u.username)}</span></div><div class="dt-sub">💬 ${countTxt} message(s) from you · Last DM ${n.last ? fmtRelative(n.last) : 'unknown'} · Created ${fmtDate(n.created)}</div></div><div class="dt-badges">${badges}</div><div class="dt-actions"><button class="dt-dm" title="Open DM"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="7" y1="17" x2="17" y2="7"/><polyline points="7 7 17 7 17 17"/></svg></button><button class="dt-cl" title="Clean + close (click twice)">🧹 Clean</button></div></div>`;
+    return `<div class="dt-row ${selectedNotFriends.has(n.id) ? 'sel' : ''}" data-id="${n.id}"><input type="checkbox" class="dt-cb" ${selectedNotFriends.has(n.id) ? 'checked' : ''}>${avatarWithStatus(u, 40)}<div class="dt-info"><div class="dt-name" title="View profile">${esc(displayName(u))}<span>@${esc(u.username)}</span></div><div class="dt-sub">💬 ${countTxt} message(s) from you · Last DM ${n.last ? fmtRelative(n.last) : 'unknown'} · Created ${fmtDate(n.created)}</div></div><div class="dt-badges">${badges}</div><div class="dt-actions"><button class="dt-dm" title="Open DM"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="7" y1="17" x2="17" y2="7"/><polyline points="7 7 17 7 17 17"/></svg></button><button class="dt-ab danger dt-bk" title="${isBlocked(n.id) ? 'Unblock' : 'Block'}">${isBlocked(n.id) ? '🔓' : '🚫'}</button><button class="dt-cl" title="Clean + close (click twice)">🧹 Clean</button></div></div>`;
   };
   const updateNotFriendsFooter = (msg) => { 
     const sa = $('dt-n-selall'); 
@@ -952,6 +997,7 @@ async function leaveGuildAPI(guildId) {
     if (activeTab === 'notfriends') { 
       delBtn.disabled = busy || selectedNotFriends.size === 0; 
       delBtn.textContent = `🧹 Clean + close (${selectedNotFriends.size})`; 
+      blockSelBtn.disabled = busy || selectedNotFriends.size === 0; blockSelBtn.textContent = `🚫 Block (${selectedNotFriends.size})`;
       if (!msg) statusEl.style.color = ''; // 👈 AJOUT ICI
       statusEl.textContent = msg ?? `${visibleNotFriends.length} shown / ${notFriends.length} DM(s) · ${selectedNotFriends.size} selected`; 
       if (msg) { clearTimeout(window._dt_toast_timer); window._dt_toast_timer = setTimeout(() => { if (activeTab === 'notfriends') updateNotFriendsFooter(); }, 4000); }
@@ -980,7 +1026,7 @@ async function leaveGuildAPI(guildId) {
     if (_nScanRunning) return; _nScanRunning = true; notFriendsScanState = 'running'; _nScanDone = 0; _nScanTotal = notFriends.length; if (activeTab === 'notfriends') renderNotFriendsProgress(); for (const n of notFriends) { n.count = -1; n.anyMessage = undefined; }
     let _updateScheduled = false; const scheduleUI = () => { if (_updateScheduled || activeTab !== 'notfriends') return; _updateScheduled = true; requestAnimationFrame(() => { _updateScheduled = false; if (_nScanFill) _nScanFill.style.width = `${Math.round((_nScanDone / _nScanTotal) * 100)}%`; if (_nScanText) _nScanText.textContent = `${_nScanDone} / ${_nScanTotal}`; }); };
     await pMap(notFriends, async (n) => { if (!box.isConnected) return; try { const res = await scanChannelFast(n.channelId); n.count = res.count; n.anyMessage = res.anyMessage; } catch { n.count = 0; n.anyMessage = false; } _nScanDone++; scheduleUI(); await sleep(10); }, 4);
-    notFriendsScanState = 'done'; _nScanRunning = false; lockNotFriendsControls(false); if (activeTab === 'notfriends') renderNotFriends();
+    notFriendsScanState = 'done'; _nScanRunning = false; lockNotFriendsControls(false); if (activeTab === 'notfriends') renderNotFriends(); else if (activeTab === 'all') renderAll(true);
   }
   function ensureNotFriendsScanned() { if (notFriendsScanState === 'done') { renderNotFriends(); return; } if (notFriendsScanState === 'running') { renderNotFriendsProgress(); return; } scanAllNotFriends(); }
 
@@ -997,6 +1043,7 @@ async function leaveGuildAPI(guildId) {
   nListEl.addEventListener('click', async e => {
     const row = e.target.closest('.dt-row'); if (!row) return; const id = row.dataset.id;
     if (e.target.closest('.dt-av, .dt-name')) { openProfile(id); return; }
+    const bkBtn = e.target.closest('.dt-bk'); if (bkBtn) { e.stopPropagation(); const en = entryForUser(id); if (en) await singleAction(en, en.kind === 'blocked' ? 'unblock' : 'block', bkBtn); return; }
     const dmBtn = e.target.closest('.dt-dm'); if (dmBtn) { e.stopPropagation(); if (dmBtn.classList.contains('loading')) return; dmBtn.classList.add('loading'); const nf = notFriends.find(x => x.id === id); if (nf) navigateToChannel(nf.channelId); setTimeout(() => { if (dmBtn.isConnected) dmBtn.classList.remove('loading'); }, 400); return; }
     const clBtn = e.target.closest('.dt-cl'); if (clBtn) { e.stopPropagation(); if (clBtn.classList.contains('loading')) return; if (!clBtn.dataset.armed) { clBtn.dataset.armed = '1'; clBtn.classList.add('armed'); clBtn.textContent = '⚠ sure?'; clBtn._timer = setTimeout(() => { if (!clBtn.isConnected) return; delete clBtn.dataset.armed; clBtn.classList.remove('armed'); clBtn.textContent = '🧹 Clean'; }, 3000); return; } clearTimeout(clBtn._timer); delete clBtn.dataset.armed; clBtn.classList.remove('armed'); clBtn.textContent = '🧹 Clean'; await cleanOneNotFriend(id, clBtn); return; }
     const cb = row.querySelector('.dt-cb'); if (e.target !== cb) cb.checked = !cb.checked; cb.checked ? selectedNotFriends.add(id) : selectedNotFriends.delete(id); row.classList.toggle('sel', cb.checked); updateNotFriendsFooter();
@@ -1204,8 +1251,6 @@ async function leaveGuildAPI(guildId) {
     updateServerFooter(`⚙️ Settings done — ${ok}/${n} ok${err ? ` · ⚠️ ${err} err` : ''}`);
   };
 
-  $('dt-s-mute-all').onclick = () => bulkMuteServers(true);
-  $('dt-s-unmute-all').onclick = () => bulkMuteServers(false);
   $('dt-s-mute-all').onclick = () => bulkMuteServers(true); $('dt-s-unmute-all').onclick = () => bulkMuteServers(false);
 
   // 🔄 Rescan manuel des settings serveurs (invalide le cache et relance)
@@ -1272,7 +1317,7 @@ async function leaveGuildAPI(guildId) {
     const n = targets.length;
     const v = await choiceDialog({ title: mute ? `🔕 Mute ${n} server${n > 1 ? 's' : ''}?` : `🔔 Unmute ${n} server${n > 1 ? 's' : ''}?`, message: mute ? `Selected will be muted <b>forever</b>.` : `Selected will be unmuted.`, choices: [{ label: 'Cancel', value: 'cancel' }, { label: mute ? '🔕 Mute' : '🔔 Unmute', value: 'go', danger: mute }] });
     if (v !== 'go') return;
-    busy = true; delBtn.disabled = true; $('dt-s-mute-all').disabled = true; $('dt-s-unmute-all').disabled = true;
+    busy = true; delBtn.disabled = true; $('dt-s-mute-all').disabled = true; $('dt-s-unmute-all').disabled = true; $('dt-s-bulk-settings').disabled = true;
     let ok = 0, err = 0;
     
     try {
@@ -1327,9 +1372,338 @@ async function leaveGuildAPI(guildId) {
   }
 
   // ════════════════════════════════════════════════════════
+  //  ACTION ENGINE (shared by the All tab and the block buttons)
+  // ════════════════════════════════════════════════════════
+  // Every person / conversation / server becomes an "entry" with a kind:
+  // friend · dm (non-friend DM) · incoming · outgoing (requests) · blocked · group · server
+  const ACTIONS = {
+    clean:    { icon: '🧹', label: 'Clean my messages', kinds: ['friend', 'dm', 'blocked', 'group'], need: e => e.kind !== 'blocked' || !!e.channelId, danger: true, arm: true, mode: 'clean', done: 'cleaned' },
+    close:    { icon: '✕',  label: 'Close DM', kinds: ['dm', 'blocked'], need: e => !!e.channelId, arm: true, mode: 'action', done: 'closed' },
+    accept:   { icon: '✓',  label: 'Accept request', kinds: ['incoming'], ok: true, mode: 'action', done: 'accepted' },
+    ignore:   { icon: '✕',  label: 'Ignore request', kinds: ['incoming'], danger: true, arm: true, mode: 'action', done: 'ignored' },
+    cancel:   { icon: '↩',  label: 'Cancel request', kinds: ['outgoing'], danger: true, arm: true, mode: 'action', done: 'cancelled' },
+    unfriend: { icon: '👋', label: 'Unfriend', kinds: ['friend'], danger: true, cleanable: true, mode: 'remove', done: 'removed' },
+    block:    { icon: '🚫', label: 'Block', kinds: ['friend', 'dm', 'incoming', 'outgoing'], danger: true, cleanable: true, mode: 'block', done: 'blocked' },
+    unblock:  { icon: '🔓', label: 'Unblock', kinds: ['blocked'], arm: true, mode: 'action', done: 'unblocked' },
+    leave:    { icon: '🚪', label: 'Leave', kinds: ['group', 'server'], danger: true, arm: true, mode: 'leaveAny', done: 'left' },
+  };
+  const ROW_ACTIONS = { friend: ['clean', 'unfriend', 'block'], dm: ['clean', 'close', 'block'], incoming: ['accept', 'ignore', 'block'], outgoing: ['cancel', 'block'], blocked: ['clean', 'close', 'unblock'], group: ['clean', 'leave'], server: ['leave'] };
+  const supports = (e, act) => { const a = ACTIONS[act]; return !!a && a.kinds.includes(e.kind) && (!a.need || a.need(e)); };
+  const KIND_META = {
+    friend:   { icon: '👤', label: 'Friend',   color: '#23a55a' },
+    dm:       { icon: '💬', label: 'DM',       color: '#5865f2' },
+    incoming: { icon: '📥', label: 'Request',  color: '#faa61a' },
+    outgoing: { icon: '📤', label: 'Sent',     color: '#faa61a' },
+    blocked:  { icon: '🚫', label: 'Blocked',  color: '#da373c' },
+    group:    { icon: '👥', label: 'Group',    color: '#8891ff' },
+    server:   { icon: '🌐', label: 'Server',   color: '#00a8fc' },
+  };
+  const KIND_ORDER = { friend: 0, incoming: 1, outgoing: 2, dm: 3, blocked: 4, group: 5, server: 6 };
+
+  function buildAllEntries() {
+    const out = [], bIds = new Set(blocked.map(b => b.id)), pIds = new Set(pending.map(p => p.id));
+    const userEntry = (kind, x, extra = {}) => ({ key: `${kind}:${x.id}`, kind, id: x.id, user: x.user, name: displayName(x.user), search: `${x.user.username} ${x.user.global_name ?? ''} ${x.id}`, created: x.created, ...extra });
+    for (const f of friends) out.push(userEntry('friend', f, { since: f.since, last: dmLastByUserId.get(f.id) || null, channelId: dmChannelByUserId.get(f.id) || null, ref: f }));
+    for (const p of pending) out.push(userEntry(p.incoming ? 'incoming' : 'outgoing', p, { since: p.since, last: p.since, channelId: dmChannelByUserId.get(p.id) || null, ref: p }));
+    for (const b of blocked) out.push(userEntry('blocked', b, { since: b.since, last: dmLastByUserId.get(b.id) || b.since, channelId: dmChannelByUserId.get(b.id) || null, ref: b }));
+    for (const n of notFriends) if (!bIds.has(n.id) && !pIds.has(n.id) && !friendIds.has(n.id)) out.push(userEntry('dm', n, { since: n.last, last: n.last, channelId: n.channelId, ref: n }));
+    for (const g of groups) out.push({ key: `group:${g.id}`, kind: 'group', id: g.id, name: g.name, search: `${g.name} ${g.members} ${g.id}`, created: g.created, since: g.created, last: g.last, channelId: g.id, ref: g });
+    for (const s of servers) out.push({ key: `server:${s.id}`, kind: 'server', id: s.id, name: s.name, search: `${s.name} ${s.id}`, created: s.created, since: s.created, last: null, ref: s });
+    return out;
+  }
+  const entryForUser = id => { const all = buildAllEntries(); return all.find(e => e.id === id && e.kind === 'blocked') || all.find(e => e.id === id && e.user) || null; };
+  const dropRel = id => { friends = friends.filter(x => x.id !== id); friendIds.delete(id); pending = pending.filter(x => x.id !== id); blocked = blocked.filter(x => x.id !== id); selectedFriends.delete(id); };
+  const dropDM = id => { notFriends = notFriends.filter(x => x.id !== id); selectedNotFriends.delete(id); dmChannelByUserId.delete(id); tempChannels.delete(id); };
+  const subProgress = (progress, name) => progress && ({ setMode: m => progress.setMode(m), update: (done, total, _n, err) => progress.setCleanProgress(done, total, name, err), setRateLimit: (w, a, m) => progress.setRateLimit(w, a, m), clearRateLimit: () => progress.clearRateLimit(), isCancelled: () => progress.isCancelled() });
+
+  // Runs one action on one entry. Never touches the UI except through `progress`.
+  async function execAction(e, act, { progress = null, clean = false } = {}) {
+    const res = { ok: false, deleted: 0, cleanTotal: 0, cleanErrors: 0, cancelled: false, msg: '' };
+    const onWait = progress ? ({ waitMs, attempt, max }) => progress.setRateLimit(waitMs, attempt, max) : ({ waitMs, attempt, max }) => { statusEl.textContent = `🐢 Rate limited, retry ${attempt}/${max} in ${(waitMs / 1000).toFixed(1)}s`; };
+    const openCh = () => (e.kind === 'group' ? e.id : (dmChannelByUserId.get(e.id) || e.channelId || null));
+    const hist = extra => pushHistory({ id: e.id, name: e.user ? null : e.name, username: e.user?.username || null, global_name: e.user?.global_name || null, avatarUrl: e.user ? avatarUrl(e.user) : (e.kind === 'group' ? iconUrl(e.ref) : null), at: Date.now(), dmDeleted: res.deleted, ...extra });
+
+    // 1) Optional message wipe (always before the relationship change: once blocked / left you can't delete anymore)
+    if (clean || act === 'clean') {
+      let ch = openCh();
+      if (!ch && e.user) ch = await resolveDMChannel(e.id, true);
+      if (ch) {
+        const r = await cleanChannelMessages({ id: ch }, progress, e.name);
+        res.deleted = r.deleted || 0; res.cleanTotal = r.total || 0; res.cleanErrors = r.errors || 0;
+        if (r.cancelled) { res.cancelled = true; await cleanupTempChannels(); return res; }
+      }
+      if (act === 'clean') { await cleanupTempChannels(); res.ok = true; hist({ kind: 'clean', target: e.kind }); return res; }
+    }
+
+    // 2) The action itself
+    switch (act) {
+      case 'close': {
+        res.ok = await closeDMChannel(openCh());
+        if (res.ok) { hist({ kind: 'notfriend', removedAt: Date.now(), dmClosed: true }); dropDM(e.id); }
+        break;
+      }
+      case 'unfriend': {
+        res.ok = await removeFriendAPI(e.id, onWait);
+        if (res.ok) { const ch = openCh(); const closed = ch ? await closeDMChannel(ch) : false; if (closed) dropDM(e.id); hist({ kind: 'friend', removedAt: Date.now(), cleaned: res.deleted > 0, dmClosed: closed, friendSince: e.since ? e.since.getTime() : null }); dropRel(e.id); }
+        break;
+      }
+      case 'block': {
+        res.ok = await blockUserAPI(e.id, onWait);
+        if (res.ok) {
+          const ch = openCh(); const closed = ch ? await closeDMChannel(ch) : false; if (closed) dropDM(e.id);
+          hist({ kind: 'block', was: e.kind, dmClosed: closed });
+          dropRel(e.id); blocked.unshift({ id: e.id, user: e.user, since: new Date(), created: createdAt(e.id) });
+        }
+        break;
+      }
+      case 'unblock': {
+        res.ok = await removeFriendAPI(e.id, onWait);
+        if (res.ok) { hist({ kind: 'unblock' }); dropRel(e.id); }
+        break;
+      }
+      case 'accept': {
+        res.ok = await acceptRequestAPI(e.id, onWait);
+        if (res.ok) { hist({ kind: 'request', result: 'accepted' }); dropRel(e.id); friends.unshift({ id: e.id, user: e.user, since: new Date(), created: createdAt(e.id) }); friendIds.add(e.id); notFriends = notFriends.filter(n => n.id !== e.id); }
+        break;
+      }
+      case 'ignore': case 'cancel': {
+        res.ok = await removeFriendAPI(e.id, onWait);
+        if (res.ok) { hist({ kind: 'request', result: act === 'ignore' ? 'ignored' : 'cancelled', incoming: act === 'ignore' }); dropRel(e.id); }
+        break;
+      }
+      case 'leave': {
+        if (e.kind === 'group') {
+          const silent = silentCb.checked; res.ok = await leaveGroupAPI(e.ref, silent);
+          if (res.ok) { logLeftGroup(e.ref, { deleted: res.deleted, silent }); groups = groups.filter(x => x.id !== e.id); selectedGroups.delete(e.id); }
+        } else {
+          const r = await leaveGuildAPI(e.id); res.ok = r.success; if (!r.success) res.msg = `${r.message} (${r.status})`;
+          if (res.ok) { const s = e.ref; pushHistory({ kind: 'server', id: s.id, name: s.name, iconUrl: serverIconUrl(s), owner: s.owner, wasMuted: s.muted, notifications: s.notifications, leftAt: Date.now(), createdTs: s.created.getTime() }); servers = servers.filter(x => x.id !== e.id); selectedServers.delete(e.id); }
+        }
+        break;
+      }
+    }
+    if (!res.ok && !res.msg) res.msg = 'request failed';
+    return res;
+  }
+
+  // Refresh every counter + the visible list after any change
+  function refreshAfterChange(msg) {
+    $('dt-fcount').textContent = friends.length; $('dt-gcount').textContent = groups.length; $('dt-ncount').textContent = notFriends.length; $('dt-scount').textContent = servers.length;
+    $('dt-acount').textContent = buildAllEntries().length;
+    const keep = el => { const t = el.scrollTop; return () => { el.scrollTop = t; }; };
+    if (activeTab === 'all') { const r = keep(aListEl); renderAll(true); r(); updateAllFooter(msg); }
+    else if (activeTab === 'friends') { const r = keep(fListEl); renderFriends(true); r(); updateFriendFooter(msg); }
+    else if (activeTab === 'notfriends') { const r = keep(nListEl); renderNotFriends(true); r(); updateNotFriendsFooter(msg); }
+    else if (activeTab === 'groups') { const r = keep(gListEl); renderGroups(); r(); updateGroupFooter(msg); }
+    else if (activeTab === 'servers') { const r = keep(sListEl); renderServers(true); r(); updateServerFooter(msg); }
+  }
+
+  async function askCleanFirst({ act, title, n, channelId }) {
+    let hint = '';
+    if (channelId) { statusEl.textContent = '🔍 Checking messages…'; const c = await quickCountMyMessages(channelId); hint = c > 0 ? `<b style="color:#fff">${c}${c >= 100 ? '+' : ''}</b> recent message(s) from you in the DM.` : `No message from you in the latest 100.`; }
+    else if (n === 1) hint = `No open DM (old messages may still exist, cleaning will check).`;
+    const verb = ACTIONS[act].label;
+    const extra = act === 'block' ? `<br><span style="color:#949ba4;font-size:12px">Blocking also removes the friendship / request, and they can't DM you anymore. You can unblock later from the All tab.</span>` : '';
+    return await choiceDialog({ title, message: `${hint}${extra}<br><br>Delete <b style="color:#fff">your messages</b> first? It has to be done <i>before</i>, after that the DM is closed.<br><br><span style="color:#faa61a">⚠️ Message deletion cannot be undone.</span>`, choices: [{ label: 'Cancel', value: null }, { label: `${ACTIONS[act].icon} ${verb} only`, value: 'plain', danger: act !== 'unblock' }, { label: `🧹 Clean DMs + ${verb.toLowerCase()}`, value: 'clean', danger: true }] });
+  }
+
+  // One entry, triggered from a row button
+  async function singleAction(e, act, btn) {
+    if (busy || !supports(e, act)) return;
+    let clean = false;
+    if (ACTIONS[act].cleanable) {
+      busy = true; if (btn) btn.classList.add('loading');
+      const v = await askCleanFirst({ act, title: `${ACTIONS[act].icon} ${ACTIONS[act].label} ${e.name}?`, n: 1, channelId: e.channelId || dmChannelByUserId.get(e.id) });
+      busy = false; if (btn?.isConnected) btn.classList.remove('loading');
+      if (!v) { refreshAfterChange(); return; } clean = v === 'clean';
+    }
+    busy = true; if (btn) { btn.classList.add('loading'); btn.textContent = '…'; }
+    statusEl.textContent = `${ACTIONS[act].icon} ${ACTIONS[act].label}: ${e.name}…`;
+    const progress = (clean || act === 'clean') ? createProgressOverlay('clean') : null;
+    let res; try { res = await execAction(e, act, { progress, clean }); } catch (x) { res = { ok: false, msg: x.message, deleted: 0 }; }
+    if (progress) { if (!res.cleanTotal && !res.cancelled) progress.remove(); else progress.finish(res.deleted, res.cleanTotal, res.cleanErrors, res.cancelled); }
+    busy = false; if (res.ok) selectedAll.delete(e.key);
+    if (!box.isConnected) return;
+    refreshAfterChange(res.cancelled ? '⛔ Cancelled.' : res.ok ? `✅ ${e.name} ${ACTIONS[act].done}${res.deleted ? ` · 🧹 ${res.deleted} msg` : ''}` : `⚠️ ${e.name}: ${res.msg}`);
+  }
+
+  // Many entries, same action
+  async function runBulkAction(act, entries, { clean = false } = {}) {
+    const n = entries.length; if (!n) return; const a = ACTIONS[act];
+    busy = true; delBtn.disabled = true; blockSelBtn.disabled = true;
+    const progress = createProgressOverlay(a.mode); progress.setGlobal(0, n, '', 0);
+    let ok = 0, err = 0, msgs = 0, cancelled = false;
+    for (const e of entries) {
+      if (progress.isCancelled() || !box.isConnected) { cancelled = true; break; }
+      progress.setMode(a.mode); progress.setGlobal(ok, n, e.name, err);
+      let res; try { res = await execAction(e, act, { progress: subProgress(progress, e.name), clean }); } catch (x) { res = { ok: false, msg: x.message }; }
+      progress.setCleanProgress(0, 0, '', 0); progress.clearRateLimit();
+      if (res.cancelled) { cancelled = true; break; }
+      msgs += res.deleted || 0;
+      if (res.ok) { ok++; selectedAll.delete(e.key); } else { err++; console.warn(`⚠️ ${a.label} failed for ${e.name}:`, res.msg); }
+      progress.setMode(a.mode); progress.setGlobal(ok, n, '', err);
+      await sleep((act === 'clean' ? 300 : 800) + Math.random() * 400);
+    }
+    await cleanupTempChannels();
+    cancelled = cancelled || progress.isCancelled(); progress.setMode(a.mode); progress.finish(ok, n, err, cancelled); busy = false;
+    if (!box.isConnected) return;
+    refreshAfterChange(`${cancelled ? '⛔ Cancelled' : '✅ Done'} · ${ok}/${n} ${a.done}${err ? ` · ⚠️ ${err} err` : ''}${msgs ? ` · 🧹 ${msgs} msg` : ''}`);
+  }
+
+  // Confirmation dialogs + bulk run
+  async function bulkActionFlow(act, targets) {
+    const a = ACTIONS[act], n = targets.length; if (!n || busy) return;
+    let clean = false;
+    if (a.cleanable) {
+      const v = await askCleanFirst({ act, title: `${a.icon} ${a.label} ${n} user${n > 1 ? 's' : ''}?`, n });
+      if (!v) return; clean = v === 'clean';
+    } else {
+      const names = targets.slice(0, 6).map(t => esc(t.name)).join(', ') + (n > 6 ? ` +${n - 6}` : '');
+      const v = await choiceDialog({ title: `${a.icon} ${a.label} · ${n} item${n > 1 ? 's' : ''}?`, message: `${names}${a.danger ? `<br><br><span style="color:#faa61a">⚠️ Cannot be undone.</span>` : ''}`, choices: [{ label: 'Cancel', value: null }, { label: `${a.icon} ${a.label}`, value: 'go', danger: !!a.danger }] });
+      if (v !== 'go') return;
+    }
+    await runBulkAction(act, targets, { clean });
+  }
+
+  async function bulkAllMenu() {
+    const entries = buildAllEntries().filter(e => selectedAll.has(e.key));
+    if (!entries.length || busy) return;
+    const byKind = {}; entries.forEach(e => { byKind[e.kind] = (byKind[e.kind] || 0) + 1; });
+    const summary = Object.entries(byKind).map(([k, c]) => `${KIND_META[k].icon} ${c} ${KIND_META[k].label.toLowerCase()}${c > 1 ? 's' : ''}`).join(' · ');
+    const choices = Object.entries(ACTIONS).map(([act, a]) => ({ act, a, c: entries.filter(e => supports(e, act)).length })).filter(x => x.c > 0).map(({ act, a, c }) => ({ label: `${a.icon} ${a.label} (${c})`, value: act, danger: !!a.danger }));
+    choices.push({ label: 'Cancel', value: null });
+    const act = await choiceDialog({ title: `⚡ ${entries.length} selected`, message: `${summary}<br><br><span style="color:#949ba4;font-size:12px">Pick an action. Only the selected items that support it are affected.</span>`, choices });
+    if (!act) return;
+    await bulkActionFlow(act, entries.filter(e => supports(e, act)));
+  }
+
+  function exportBackup() {
+    const u = x => ({ id: x.id, username: x.user?.username, global_name: x.user?.global_name || null });
+    const data = { exportedAt: new Date().toISOString(), account: { id: ME.id, username: ME.username },
+      friends: friends.map(f => ({ ...u(f), since: f.since ? f.since.toISOString() : null })),
+      requests: pending.map(p => ({ ...u(p), direction: p.incoming ? 'incoming' : 'outgoing' })),
+      blocked: blocked.map(u), dms: notFriends.map(u),
+      groups: groups.map(g => ({ id: g.id, name: g.name, members: g.members })),
+      servers: servers.map(s => ({ id: s.id, name: s.name, owner: s.owner })), history };
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `discord-backup-${ME.username}-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 3000);
+    return data;
+  }
+
+  // ════════════════════════════════════════════════════════
+  //  ALL TAB
+  // ════════════════════════════════════════════════════════
+  const selectedAll = new Set(); let visibleAll = [];
+  const ALL_CHIPS = { all: () => true, friend: e => e.kind === 'friend', dm: e => e.kind === 'dm', group: e => e.kind === 'group', server: e => e.kind === 'server', pending: e => e.kind === 'incoming' || e.kind === 'outgoing', blocked: e => e.kind === 'blocked' };
+  function getVisibleAll(all) {
+    const q = $('dt-a-q').value.trim().toLowerCase(), chip = ALL_CHIPS[activeChipAll] || ALL_CHIPS.all;
+    const l = all.filter(e => chip(e) && (!q || e.search.toLowerCase().includes(q)));
+    const key = $('dt-a-sort').value, m = sortDirAll === 'asc' ? 1 : -1, emptyTs = m === 1 ? Infinity : -Infinity;
+    const ts = d => d ? d.getTime() : emptyTs;
+    const byName = (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+    l.sort((a, b) => {
+      if (key === 'name') return m * byName(a, b);
+      if (key === 'type') return (KIND_ORDER[a.kind] - KIND_ORDER[b.kind]) || byName(a, b);
+      if (key === 'created') return m * (a.created.getTime() - b.created.getTime());
+      return m * (ts(a.last || a.since) - ts(b.last || b.since));
+    });
+    return l;
+  }
+  function allSubLine(e) {
+    const r = fmtRelative;
+    switch (e.kind) {
+      case 'friend': return `Friend since ${e.since ? fmtDate(e.since) : 'unknown'} · Last DM ${e.last ? r(e.last) : 'unknown'}`;
+      case 'dm': { const c = e.ref.count; return `💬 ${c < 0 ? '…' : c} message(s) from you · Last DM ${e.last ? r(e.last) : 'unknown'}`; }
+      case 'incoming': return `Sent you a friend request ${e.since ? r(e.since) : ''}`;
+      case 'outgoing': return `You sent a friend request ${e.since ? r(e.since) : ''}`;
+      case 'blocked': return `Blocked ${e.since ? r(e.since) : ''}${e.channelId ? ' · DM still open' : ''}`;
+      case 'group': return `${e.ref.size} member${e.ref.size > 1 ? 's' : ''} · Last activity ${e.last ? r(e.last) : 'unknown'}`;
+      case 'server': { const s = e.ref; return `Created ${fmtDate(s.created)}${s.owner ? ' · 👑 Owner' : ''}${s.muted ? ' · 🔕 Muted' : ''}`; }
+    }
+    return '';
+  }
+  const allRowHtml = e => {
+    const km = KIND_META[e.kind], sel = selectedAll.has(e.key);
+    let av;
+    if (e.user) av = avatarWithStatus(e.user, 40);
+    else if (e.kind === 'group') av = e.ref.icon ? `<img class="dt-av" loading="lazy" src="${iconUrl(e.ref)}">` : `<div class="dt-av dt-av-ph ${e.ref.solo ? 'solo' : ''}">👥</div>`;
+    else av = e.ref.icon ? `<img class="dt-av" loading="lazy" src="${serverIconUrl(e.ref)}">` : `<div class="dt-av dt-av-ph" style="background:linear-gradient(135deg,#5865f2,#4752c4)">${esc((e.name[0] || '?').toUpperCase())}</div>`;
+    const extra = e.user ? [isNewAccount(e) ? `<span class="dt-badge" title="New account" style="color:#5865f2;background:#5865f220;border:1px solid #5865f255">🆕</span>` : '', !e.user.avatar ? `<span class="dt-badge" title="No avatar" style="color:#b5bac1;background:#b5bac120;border:1px solid #b5bac155">👻</span>` : ''].join('') : '';
+    const openBtn = (e.user || e.kind === 'group' || e.kind === 'server') ? `<button class="dt-ab" data-act="open" title="${e.user ? 'Open DM' : 'Open'}"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="7" y1="17" x2="17" y2="7"/><polyline points="7 7 17 7 17 17"/></svg></button>` : '';
+    const btns = (ROW_ACTIONS[e.kind] || []).filter(act => supports(e, act)).map(act => { const a = ACTIONS[act]; return `<button class="dt-ab ${a.danger ? 'danger' : ''} ${a.ok ? 'ok' : ''}" data-act="${act}" title="${esc(a.label)}${a.arm ? ' (click twice)' : ''}">${a.icon}</button>`; }).join('');
+    return `<div class="dt-row ${sel ? 'sel' : ''}" data-key="${esc(e.key)}"><input type="checkbox" class="dt-cb" ${sel ? 'checked' : ''}>${av}<div class="dt-info"><div class="dt-name" title="${e.user ? 'View profile' : 'Open'}">${esc(e.name)}${e.user ? `<span>@${esc(e.user.username)}</span>` : ''}</div><div class="dt-sub">${allSubLine(e)}</div></div><div class="dt-badges">${extra}<span class="dt-kind" style="color:${km.color};background:${km.color}1f;border-color:${km.color}55">${km.icon} ${km.label}</span></div><div class="dt-actions">${openBtn}${btns}</div></div>`;
+  };
+  function updateAllFooter(msg) {
+    const sa = $('dt-a-selall');
+    if (sa) { const k = visibleAll.filter(e => selectedAll.has(e.key)).length; sa.checked = visibleAll.length > 0 && k === visibleAll.length; sa.indeterminate = k > 0 && k < visibleAll.length; }
+    if (activeTab !== 'all') return;
+    delBtn.disabled = busy || selectedAll.size === 0; delBtn.textContent = `⚡ Actions (${selectedAll.size})`;
+    if (!msg) statusEl.style.color = '';
+    statusEl.textContent = msg ?? `${visibleAll.length} shown · ${selectedAll.size} selected`;
+    if (msg) { clearTimeout(window._dt_toast_timer); window._dt_toast_timer = setTimeout(() => { if (activeTab === 'all') updateAllFooter(); }, 4000); }
+  }
+  let _lastAllHash = '';
+  function renderAll(force = false) {
+    const all = buildAllEntries(); const keys = new Set(all.map(e => e.key));
+    for (const k of [...selectedAll]) if (!keys.has(k)) selectedAll.delete(k);
+    const counts = {}; for (const [c, f] of Object.entries(ALL_CHIPS)) counts[c] = all.filter(f).length;
+    box.querySelectorAll('#dt-a-chips .dt-cc').forEach(el => { el.textContent = counts[el.dataset.cc] ?? ''; });
+    box.querySelectorAll('#dt-a-chips .dt-chip').forEach(c => c.classList.toggle('active', c.dataset.chip === activeChipAll));
+    $('dt-acount').textContent = all.length;
+    visibleAll = getVisibleAll(all);
+    const hash = visibleAll.map(e => e.key + ':' + (selectedAll.has(e.key) ? 1 : 0)).join(',');
+    if (!force && hash === _lastAllHash) { updateAllFooter(); refreshStatusDots(); return; }
+    _lastAllHash = hash;
+    aListEl.innerHTML = visibleAll.length ? visibleAll.map(allRowHtml).join('') : `<div class="dt-empty">${all.length === 0 ? 'Nothing here 🎉' : 'No matches for your filters.'}</div>`;
+    updateAllFooter(); refreshStatusDots();
+  }
+  function updateAllDirLabel() { const btn = $('dt-a-dir'), key = $('dt-a-sort').value; btn.textContent = sortDirAll === 'asc' ? '↑' : '↓'; btn.style.visibility = key === 'type' ? 'hidden' : ''; btn.title = key === 'name' ? (sortDirAll === 'asc' ? 'A → Z' : 'Z → A') : (sortDirAll === 'asc' ? 'Oldest first' : 'Newest first'); }
+  updateAllDirLabel();
+
+  aListEl.addEventListener('click', async ev => {
+    const row = ev.target.closest('.dt-row'); if (!row) return;
+    const e = buildAllEntries().find(x => x.key === row.dataset.key); if (!e) return;
+    const open = () => { if (e.kind === 'server') navigateToGuild(e.id); else if (e.kind === 'group') navigateToChannel(e.id); else if (e.channelId) navigateToChannel(e.channelId); else openDM(e.id); };
+    if (ev.target.closest('.dt-av, .dt-av-wrap, .dt-name')) { if (e.user) openProfile(e.id); else open(); return; }
+    const btn = ev.target.closest('.dt-ab[data-act]');
+    if (btn) {
+      ev.stopPropagation(); if (busy || btn.classList.contains('loading')) return;
+      const act = btn.dataset.act; if (act === 'open') { open(); return; }
+      if (ACTIONS[act].arm && !btn.dataset.armed) { btn.dataset.armed = '1'; btn.classList.add('armed'); btn.dataset.orig = btn.textContent; btn.textContent = '⚠'; btn._t = setTimeout(() => { if (!btn.isConnected) return; delete btn.dataset.armed; btn.classList.remove('armed'); btn.textContent = btn.dataset.orig; }, 3000); return; }
+      clearTimeout(btn._t); delete btn.dataset.armed; btn.classList.remove('armed');
+      await singleAction(e, act, btn); return;
+    }
+    const cb = row.querySelector('.dt-cb'); if (ev.target !== cb) cb.checked = !cb.checked;
+    cb.checked ? selectedAll.add(e.key) : selectedAll.delete(e.key); row.classList.toggle('sel', cb.checked); updateAllFooter();
+  });
+  let _aSearchTimer = null; $('dt-a-q').addEventListener('input', () => { clearTimeout(_aSearchTimer); _aSearchTimer = setTimeout(() => renderAll(), 180); });
+  $('dt-a-sort').addEventListener('change', () => { updateAllDirLabel(); saveCurrentPrefs(); renderAll(true); });
+  $('dt-a-dir').onclick = () => { sortDirAll = sortDirAll === 'desc' ? 'asc' : 'desc'; updateAllDirLabel(); saveCurrentPrefs(); renderAll(true); };
+  $('dt-a-selall').onchange = ev => { visibleAll.forEach(e => ev.target.checked ? selectedAll.add(e.key) : selectedAll.delete(e.key)); renderAll(true); };
+  $('dt-a-export').onclick = () => { const d = exportBackup(); updateAllFooter(`💾 Exported ${d.friends.length} friends, ${d.blocked.length} blocked, ${d.servers.length} servers`); };
+  box.querySelectorAll('#dt-a-chips .dt-chip').forEach(chip => { chip.onclick = () => { activeChipAll = chip.dataset.chip; saveCurrentPrefs(); renderAll(true); }; });
+
+  // ════════════════════════════════════════════════════════
   //  HISTORY TAB
   // ════════════════════════════════════════════════════════
+  const NEW_HIST_KINDS = ['block', 'unblock', 'request', 'clean'];
+  const newHistoryRowHtml = h => {
+    const name = h.name || h.global_name || h.username || h.id, isUser = !!h.username;
+    const tags = [];
+    if (h.kind === 'block') { tags.push(`<span class="dt-hist-tag friend">🚫 Blocked</span>`); if (h.was === 'friend') tags.push(`<span class="dt-hist-tag orange">👤 was a friend</span>`); else if (h.was === 'incoming' || h.was === 'outgoing') tags.push(`<span class="dt-hist-tag orange">⏳ had a request</span>`); }
+    else if (h.kind === 'unblock') tags.push(`<span class="dt-hist-tag green">🔓 Unblocked</span>`);
+    else if (h.kind === 'request') tags.push(h.result === 'accepted' ? `<span class="dt-hist-tag green">✓ Request accepted</span>` : `<span class="dt-hist-tag grey">✕ Request ${esc(h.result)}</span>`);
+    else if (h.kind === 'clean') tags.push(`<span class="dt-hist-tag">🧹 Messages cleaned</span>`);
+    if (h.dmDeleted > 0) tags.push(`<span class="dt-hist-tag green">🧹 ${h.dmDeleted} msg</span>`);
+    if (h.dmClosed) tags.push(`<span class="dt-hist-tag">👋 Closed</span>`);
+    const av = h.avatarUrl ? `<img class="dt-av" src="${h.avatarUrl}" style="cursor:${isUser ? 'pointer' : 'default'}" loading="lazy" alt="" onerror="this.style.opacity=.4">` : `<div class="dt-av dt-av-ph" style="cursor:default">👥</div>`;
+    const action = { block: 'Blocked', unblock: 'Unblocked', request: 'Request handled', clean: 'Cleaned' }[h.kind];
+    const actions = isUser ? `<button class="dt-dm dt-h-view" title="Profile"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="7" y1="17" x2="17" y2="7"/><polyline points="7 7 17 7 17 17"/></svg></button>` : '';
+    return `<div class="dt-row dt-hrow" data-id="${h.id}" data-kind="${h.kind}" data-user="${isUser ? 1 : 0}">${av}<div class="dt-info"><div class="dt-name" style="cursor:default;text-decoration:none">${esc(name)}${isUser ? `<span>@${esc(h.username)}</span>` : ''}</div><div class="dt-hist-meta">${tags.join('')}</div><div class="dt-hist-date">${action} ${fmtTsRelative(h.at)} · ${fmtDateTime(h.at)}</div></div><div class="dt-actions">${actions}</div></div>`;
+  };
   const historyRowHtml = h => {
+    if (NEW_HIST_KINDS.includes(h.kind)) return newHistoryRowHtml(h);
     const isGroup = h.kind === 'group', isNotFriend = h.kind === 'notfriend', isServer = h.kind === 'server';
     const name = isGroup || isServer ? h.name : (h.global_name || h.username);
     const sub = (isGroup || isServer || isNotFriend) ? null : `@${h.username}`;
@@ -1347,26 +1721,27 @@ async function leaveGuildAPI(guildId) {
   };
   function renderHistory() {
     const hq = $('dt-hq').value.trim().toLowerCase(), hf = $('dt-hfilter').value;
-    const list = history.filter(h => { if (hf !== 'all' && h.kind !== hf) return false; if (!hq) return true; const name = h.kind === 'group' || h.kind === 'server' ? h.name : `${h.username} ${h.global_name || ''}`; return `${name} ${h.id}`.toLowerCase().includes(hq); });
+    const list = history.filter(h => { if (hf !== 'all' && h.kind !== hf) return false; if (!hq) return true; const name = `${h.name || ''} ${h.username || ''} ${h.global_name || ''}`; return `${name} ${h.id}`.toLowerCase().includes(hq); });
     hListEl.innerHTML = list.length ? list.map(historyRowHtml).join('') : `<div class="dt-empty">${history.length === 0 ? 'No history.' : 'No matches.'}</div>`;
     $('dt-hcount').textContent = history.length;
-    const totalMsg = history.reduce((s, h) => s + (h.dmDeleted || h.msgDeleted || 0), 0), friendCount = history.filter(h => h.kind === 'friend').length, groupCount = history.filter(h => h.kind === 'group').length, nfCount = history.filter(h => h.kind === 'notfriend').length, srvCount = history.filter(h => h.kind === 'server').length;
-    $('dt-hstats').textContent = history.length > 0 ? `${friendCount}👤 · ${groupCount}👥 · ${nfCount}💬 · ${srvCount}🌐 · 🧹 ${totalMsg}` : '';
+    const totalMsg = history.reduce((s, h) => s + (h.dmDeleted || h.msgDeleted || 0), 0), friendCount = history.filter(h => h.kind === 'friend').length, groupCount = history.filter(h => h.kind === 'group').length, nfCount = history.filter(h => h.kind === 'notfriend').length, srvCount = history.filter(h => h.kind === 'server').length, blkCount = history.filter(h => h.kind === 'block').length;
+    $('dt-hstats').textContent = history.length > 0 ? `${friendCount}👤 · ${groupCount}👥 · ${nfCount}💬 · ${srvCount}🌐 · ${blkCount}🚫 · 🧹 ${totalMsg}` : '';
   }
-  hListEl.addEventListener('click', e => { const row = e.target.closest('.dt-row'); if (!row) return; const id = row.dataset.id, kind = row.dataset.kind; if ((kind === 'friend' || kind === 'notfriend') && e.target.closest('.dt-h-view, .dt-av, .dt-name')) openProfile(id); });
+  hListEl.addEventListener('click', e => { const row = e.target.closest('.dt-row'); if (!row) return; const id = row.dataset.id, kind = row.dataset.kind; if ((kind === 'friend' || kind === 'notfriend' || row.dataset.user === '1') && e.target.closest('.dt-h-view, .dt-av, .dt-name')) openProfile(id); });
   $('dt-hq').addEventListener('input', renderHistory); $('dt-hfilter').addEventListener('change', renderHistory);
   $('dt-hclear').onclick = async () => { if (history.length === 0) return; const v = await choiceDialog({ title: 'Clear history?', message: `Clear <b>${history.length}</b> entries?<br><br><span style="color:#faa61a">⚠️ Cannot be undone.</span>`, choices: [{ label: 'Cancel', value: 'cancel' }, { label: '🗑 Clear', value: 'clear', danger: true }] }); if (v === 'clear') { clearHistory(); renderHistory(); } };
 
   // ════════════════════════════════════════════════════════
   //  BULK ACTIONS (FRIENDS, GROUPS, NOT FRIENDS)
   // ════════════════════════════════════════════════════════
-  delBtn.onclick = async () => { if (busy) return; if (activeTab === 'friends') return bulkRemoveFriends(); if (activeTab === 'groups') return bulkLeaveGroups(); if (activeTab === 'notfriends') return bulkCleanNotFriends(); if (activeTab === 'servers') return bulkLeaveServers(); };
+  blockSelBtn.onclick = async () => { if (busy) return; const ids = activeTab === 'friends' ? [...selectedFriends] : activeTab === 'notfriends' ? [...selectedNotFriends] : []; const entries = ids.map(entryForUser).filter(e => e && supports(e, 'block')); if (!entries.length) { refreshAfterChange('ℹ️ Nothing to block (already blocked?)'); return; } await bulkActionFlow('block', entries); };
+  delBtn.onclick = async () => { if (busy) return; if (activeTab === 'all') return bulkAllMenu(); if (activeTab === 'friends') return bulkRemoveFriends(); if (activeTab === 'groups') return bulkLeaveGroups(); if (activeTab === 'notfriends') return bulkCleanNotFriends(); if (activeTab === 'servers') return bulkLeaveServers(); };
 
   async function bulkRemoveFriends() {
     if (!selectedFriends.size) return; const targets = friends.filter(f => selectedFriends.has(f.id)), n = targets.length; busy = true; delBtn.disabled = true; statusEl.textContent = `🔍 Checking ${n} DM(s)…`;
     const checkedTargets = []; let totalMsgCount = 0;
-    for (const f of targets) { let channelId = null; try { channelId = await resolveDMChannel(f.id); } catch {} let count = 0; if (channelId) count = await quickCountMyMessages(channelId); totalMsgCount += count; checkedTargets.push({ friend: f, msgCount: count, channelId }); }
-    busy = false; if (!box.isConnected) return; const action = await askFriendChoice({ count: n, totalMsgCount }); if (action === 'cancel') { updateFriendFooter(); return; }
+    for (const f of targets) { let channelId = null; try { channelId = await resolveDMChannel(f.id, true); } catch {} let count = 0; if (channelId) count = await quickCountMyMessages(channelId); totalMsgCount += count; checkedTargets.push({ friend: f, msgCount: count, channelId }); }
+    busy = false; if (!box.isConnected) return; const action = await askFriendChoice({ count: n, totalMsgCount }); if (action === 'cancel') { await cleanupTempChannels(); updateFriendFooter(); return; }
     const doClean = action === 'clean'; busy = true; delBtn.disabled = true; const progress = createProgressOverlay('remove'); progress.setGlobal(0, n, '', 0);
     let okCount = 0, errCount = 0, dmDeletedTotal = 0, closedCount = 0, skippedDueToCleanErrors = 0, cancelledMidway = false; const startTime = Date.now();
     for (const { friend: f, channelId } of checkedTargets) {
@@ -1378,6 +1753,7 @@ async function leaveGuildAPI(guildId) {
       try { const ok = await removeFriendAPI(f.id, ({ waitMs, attempt, max }) => progress.setRateLimit(waitMs, attempt, max)); progress.clearRateLimit(); if (ok) { okCount++; let dmClosed = false; if (channelId) { dmClosed = await closeDMChannel(channelId); if (dmClosed) closedCount++; } pushHistory({ kind: 'friend', id: f.id, username: f.user.username, global_name: f.user.global_name || null, avatarUrl: avatarUrl(f.user), removedAt: Date.now(), cleaned: !!(dmResult?.deleted || dmResult?.total), dmDeleted: dmResult?.deleted || 0, dmClosed, friendSince: f.since ? f.since.getTime() : null }); friends = friends.filter(x => x.id !== f.id); friendIds.delete(f.id); selectedFriends.delete(f.id); dmChannelByUserId.delete(f.id); } else errCount++; } catch { errCount++; }
       progress.setGlobal(okCount, n, '', errCount); await sleep((errCount > 0 ? 1400 : 900) + Math.random() * 400);
     }
+    await cleanupTempChannels();
     progress.finish(okCount, n, errCount, progress.isCancelled() || cancelledMidway); busy = false; if (!box.isConnected) return;
     const top = fListEl.scrollTop; renderFriends(); fListEl.scrollTop = top;
     const bits = [`${okCount} removed`]; if (errCount) bits.push(`${errCount} err`); if (skippedDueToCleanErrors) bits.push(`${skippedDueToCleanErrors} skip`); if (doClean && dmDeletedTotal > 0) bits.push(`🧹 ${dmDeletedTotal} msg`); if (closedCount > 0) bits.push(`👋 ${closedCount} closed`);
@@ -1423,7 +1799,7 @@ async function leaveGuildAPI(guildId) {
 
   // ── Initial render ──────────────────────────────────────
   setLoadingStep('Building the interface', 95); await sleep(60);
-  renderFriends(); renderGroups(); renderServers(); notFriendsScanState = 'idle'; if (activeTab === 'notfriends') renderNotFriendsProgress(); else renderNotFriends(); renderHistory(); applyTab();
+  renderAll(true); renderFriends(); renderGroups(); renderServers(); notFriendsScanState = 'idle'; if (activeTab === 'notfriends') renderNotFriendsProgress(); else renderNotFriends(); renderHistory(); applyTab();
   setLoadingStep('Ready!', 100); setTimeout(() => hideLoadingModal(), 450); setTimeout(() => { if (box.isConnected) scanAllNotFriends(); }, 300);
 
   // 🔄 Background fetch — workers parallèles (4), progress comme Not Friends
@@ -1484,7 +1860,7 @@ async function leaveGuildAPI(guildId) {
     }
   })();
 
-  console.log('%c✅ Discord Tools v1.4.6 ready — Fixed CORS on Canary/PTB', 'color:green;font-weight:bold;font-size:16px');
+  console.log('%c✅ Discord Tools v1.5.0 ready · All tab + block / unblock', 'color:green;font-weight:bold;font-size:16px');
 };
 
 // Auto-run on first load
