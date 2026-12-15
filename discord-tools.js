@@ -1,5 +1,5 @@
 // ============================================================
-//  Discord Tools — v1.5.0
+//  Discord Tools — v1.5.1
 //  ✨ New: "All" tab (everything in one place), block / unblock,
 //         friend requests, bulk action menu, JSON backup export
 // ============================================================
@@ -356,6 +356,11 @@ window.__dt_run = async () => {
   async function acceptRequestAPI(id, onWait) { const r = await apiFetch(`${BASE}/users/@me/relationships/${id}`, { method: 'PUT', body: JSON.stringify({}) }, onWait); return r.ok; }
   async function leaveGroupAPI(group, silent = true) { const r = await apiFetch(`${BASE}/channels/${group.id}${silent ? '?silent=true' : ''}`, { method: "DELETE" }); return r.status === 200 || r.status === 204 || r.status === 404; }
 async function leaveGuildAPI(guildId, attempt = 0) {
+  // Discord refuse qu'un propriétaire quitte son serveur (400) : on évite l'appel
+  // et on renvoie un message clair au lieu d'une erreur API opaque.
+  if (attempt === 0 && servers.find(x => x.id === guildId)?.owner) {
+    return { success: false, status: 0, message: 'You own this server: transfer ownership or delete it first' };
+  }
   try {
     // On crée des headers spécifiques SANS le Content-Type pour cette requête DELETE
     const deleteHeaders = { Authorization: TOKEN };
@@ -1146,7 +1151,7 @@ async function leaveGuildAPI(guildId, attempt = 0) {
   }
   async function leaveOneServer(id, btn, row) {
     if (busy) return; const s = servers.find(x => x.id === id); if (!s) return; busy = true; if (btn) { btn.classList.add('loading'); btn.textContent = '…'; }
-    const v = await choiceDialog({ title: `Leave ${esc(s.name)}?`, message: `You're about to leave. ${s.owner ? '⚠️ You own this server!' : ''}<br><br><span style="color:#faa61a">⚠️ Cannot be undone.</span>`, choices: [{ label: 'Cancel', value: 'cancel' }, { label: '🚪 Leave', value: 'leave', danger: true }] });
+    const v = await choiceDialog({ title: `Leave ${esc(s.name)}?`, message: `You're about to leave. ${s.owner ? "⚠️ You own this server: Discord won't let you leave it until you transfer ownership or delete it." : ''}<br><br><span style="color:#faa61a">⚠️ Cannot be undone.</span>`, choices: [{ label: 'Cancel', value: 'cancel' }, { label: '🚪 Leave', value: 'leave', danger: true }] });
     if (v !== 'leave') { busy = false; if (btn) { btn.classList.remove('loading'); btn.textContent = '🚪 Leave'; } if (box.isConnected) updateServerFooter(); return; }
     
     statusEl.textContent = `🚪 Leaving…`; 
@@ -1345,7 +1350,8 @@ async function leaveGuildAPI(guildId, attempt = 0) {
     if (busy || selectedServers.size === 0) return;
     const targets = servers.filter(s => selectedServers.has(s.id));
     const n = targets.length;
-    const v = await choiceDialog({ title: `Leave ${n} server${n > 1 ? 's' : ''}?`, message: `You're about to leave.<br><br><span style="color:#faa61a">⚠️ Cannot be undone.</span>`, choices: [{ label: 'Cancel', value: 'cancel' }, { label: '🚪 Leave all', value: 'go', danger: true }] });
+    const ownedSel = targets.filter(s => s.owner).length;
+    const v = await choiceDialog({ title: `Leave ${n} server${n > 1 ? 's' : ''}?`, message: `You're about to leave.${ownedSel ? `<br><br>👑 ${ownedSel} owned server${ownedSel > 1 ? 's' : ''} will be skipped (Discord doesn't let owners leave).` : ''}<br><br><span style="color:#faa61a">⚠️ Cannot be undone.</span>`, choices: [{ label: 'Cancel', value: 'cancel' }, { label: '🚪 Leave all', value: 'go', danger: true }] });
     if (v !== 'go') return;
     busy = true; delBtn.disabled = true; $('dt-s-mute-all').disabled = true; $('dt-s-unmute-all').disabled = true;
     const progress = createProgressOverlay('server'); progress.setGlobal(0, n, '', 0);
@@ -1860,7 +1866,7 @@ async function leaveGuildAPI(guildId, attempt = 0) {
     }
   })();
 
-  console.log('%c✅ Discord Tools v1.5.0 ready · All tab + block / unblock', 'color:green;font-weight:bold;font-size:16px');
+  console.log('%c✅ Discord Tools v1.5.1 ready · All tab + block / unblock', 'color:green;font-weight:bold;font-size:16px');
 };
 
 // Auto-run on first load
