@@ -342,7 +342,25 @@ window.__dt_run = async () => {
   const tempChannels = new Map();
   async function resolveDMChannel(userId, temp = false) { let id = dmChannelByUserId.get(userId); if (id) { if (!temp) tempChannels.delete(userId); return id; } try { const r = await apiFetch(`${BASE}/users/@me/channels`, { method: 'POST', body: JSON.stringify({ recipient_id: userId }) }); if (r.ok) { const ch = await r.json(); dmChannelByUserId.set(userId, ch.id); if (temp) tempChannels.set(userId, ch.id); return ch.id; } } catch {} return null; }
   async function cleanupTempChannels() { for (const [uid, ch] of [...tempChannels]) { tempChannels.delete(uid); if (dmChannelByUserId.get(uid) !== ch) continue; if (await closeDMChannel(ch)) dmChannelByUserId.delete(uid); } }
-  async function closeDMChannel(channelId) { if (!channelId) return false; try { const r = await apiFetch(`${BASE}/channels/${channelId}`, { method: 'DELETE' }); if (r.ok || r.status === 404) return true; } catch {} return false; }
+  // Closes a DM so it disappears from the sidebar.
+  // 1) API: DELETE without Content-Type (Discord can reject a bodiless DELETE that claims JSON), 429-aware.
+  // 2) Sidebar check: if the row is still there, click Discord's own "Close DM" button on it.
+  const dmSidebarRow = channelId => document.querySelector(`a[href="/channels/@me/${channelId}"]`)?.closest('li');
+  async function closeDMChannel(channelId) {
+    if (!channelId) return false;
+    let ok = false;
+    for (let attempt = 0; attempt < 5 && !ok; attempt++) {
+      let r; try { r = await fetch(`${BASE}/channels/${channelId}?silent=false`, { method: 'DELETE', headers: { Authorization: TOKEN } }); } catch { await sleep(800); continue; }
+      if (r.ok || r.status === 404) ok = true;
+      else if (r.status === 429) { const b = await r.json().catch(() => ({})); await sleep(Math.ceil((b.retry_after ?? 1) * 1000) + 150); }
+      else { console.warn(`⚠️ Close DM ${channelId}: HTTP ${r.status}`); break; }
+    }
+    const gone = async ms => { const end = Date.now() + ms; while (Date.now() < end) { if (!dmSidebarRow(channelId)) return true; await sleep(100); } return !dmSidebarRow(channelId); };
+    if (await gone(ok ? 1500 : 0)) return ok; // row gone (or not rendered: the DM list is virtualized)
+    const btn = dmSidebarRow(channelId)?.querySelector('[class*="closeButton"], [aria-label="Fermer le MP"], [aria-label="Close DM"]');
+    if (btn) { btn.click(); if (await gone(2000)) return true; }
+    return ok;
+  }
   async function openDM(userId) { let channelId = await resolveDMChannel(userId); if (!channelId) { window.open(`discord://-/users/${userId}`); return false; } navigateToChannel(channelId); return true; }
 
   const isMyMessage = m => m.author.id === ME.id && [0, 19, 20].includes(m.type);
