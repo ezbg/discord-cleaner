@@ -6,8 +6,8 @@
 
 A userscript that adds a native-looking panel right inside Discord Web.
 
-![Version](https://img.shields.io/badge/version-1.5.0-5865f2?style=flat-square)
-![Platform](https://img.shields.io/badge/platform/Discord%20Web-5865f2?style=flat-square)
+![Version](https://img.shields.io/badge/version-1.5.1-5865f2?style=flat-square)
+![Platform](https://img.shields.io/badge/platform-Discord%20Web-5865f2?style=flat-square)
 ![Language](https://img.shields.io/badge/language-JavaScript-f7df1e?style=flat-square)
 
 **[⚡ Quick Start](#-quick-start)** · **[🎯 Features](#-features)** · **[🔒 Safety](#-is-it-safe)** · **[❓ FAQ](#-faq)**
