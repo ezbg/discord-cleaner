@@ -1,7 +1,7 @@
 // ============================================================
-//  Discord Tools — v1.5.1
-//  ✨ New: "All" tab (everything in one place), block / unblock,
-//         friend requests, bulk action menu, JSON backup export
+//  Discord Tools — v1.6.0
+//  ✨ New: fast message wipe (rate-limit headers, parallel), removes
+//         your reactions too, cleaned DMs are closed automatically
 // ============================================================
 window.__dt_run = async () => {
   document.getElementById('__dt_box')?.remove();
@@ -89,13 +89,38 @@ window.__dt_run = async () => {
     throw new Error(`Rate limited after ${MAX} attempts`);
   }
 
-  class AdaptiveDelay {
-    #delay; #floor;
-    static MAX = 8000; static STEP_DOWN_DELAY = 20; static STEP_DOWN_FLOOR = 10; static STEP_UP_FLOOR = 400;
-    constructor(total) { this.#floor = Math.round(Math.min(2000, Math.max(600, 500 + total * 2))); this.#delay = Math.round(Math.min(2500, Math.max(800, 700 + total * 2.5))); }
-    onSuccess() { this.#floor = Math.max(500, this.#floor - AdaptiveDelay.STEP_DOWN_FLOOR); this.#delay = Math.max(this.#floor, this.#delay - AdaptiveDelay.STEP_DOWN_DELAY); }
-    onRateLimit(retrySec) { this.#floor = Math.min(AdaptiveDelay.MAX - 600, this.#floor + AdaptiveDelay.STEP_UP_FLOOR); this.#delay = Math.min(AdaptiveDelay.MAX, Math.max(retrySec * 1000 + 800, this.#floor + 600)); }
-    get current() { return this.#delay; }
+  // ── Rate gate ─────────
+  // Paces deletes on Discord's own X-RateLimit headers instead of a fixed delay:
+  // fires as soon as the bucket has room, waits exactly until reset when it is empty.
+  // An AIMD min gap absorbs the hidden sub-limits that never show up in the headers.
+  const waitCancellable = async (ms, isCancelled) => { const end = Date.now() + ms; while (Date.now() < end) { if (isCancelled?.()) return; await sleep(Math.min(100, end - Date.now())); } };
+  const fmtEta = sec => { sec = Math.max(0, Math.round(sec)); if (sec < 60) return `${sec}s`; if (sec < 3600) return `${Math.floor(sec / 60)}m${String(sec % 60).padStart(2, '0')}`; return `${Math.floor(sec / 3600)}h${String(Math.floor(sec % 3600 / 60)).padStart(2, '0')}`; };
+
+  class RateGate {
+    remaining = 1; limit = 1; resetAt = 0; inflight = 0; lastSend = 0; gap = 0; pausedUntil = 0;
+    static MAX_INFLIGHT = 3; static MAX_GAP = 3000;
+    async acquire(isCancelled) {
+      while (!isCancelled?.()) {
+        const now = Date.now();
+        if (this.pausedUntil > now) { await sleep(Math.min(100, this.pausedUntil - now)); continue; }
+        if (this.remaining <= 0) { if (this.resetAt > now) { await sleep(Math.min(100, this.resetAt - now)); continue; } if (this.inflight === 0) this.remaining = 1; else { await sleep(15); continue; } }
+        if (this.inflight >= Math.min(RateGate.MAX_INFLIGHT, Math.max(1, this.limit))) { await sleep(15); continue; }
+        const nextAt = this.lastSend + this.gap;
+        if (nextAt > now) { await sleep(Math.min(100, nextAt - now)); continue; }
+        this.remaining--; this.inflight++; this.lastSend = now; return true;
+      }
+      return false;
+    }
+    release(r) {
+      this.inflight = Math.max(0, this.inflight - 1);
+      const h = r?.headers; if (!h) return;
+      const lim = Number(h.get('x-ratelimit-limit')), rem = h.get('x-ratelimit-remaining'), ra = Number(h.get('x-ratelimit-reset-after'));
+      if (lim > 0) this.limit = lim;
+      if (rem !== null) { this.remaining = Math.max(0, Number(rem) - this.inflight); if (ra >= 0) this.resetAt = Date.now() + ra * 1000 + 25; }
+    }
+    ok() { this.gap = Math.max(0, this.gap * 0.995 - 1); }
+    hit(retrySec) { const ms = Math.ceil(retrySec * 1000) + 60 + Math.random() * 120; this.pausedUntil = Math.max(this.pausedUntil, Date.now() + ms); this.remaining = 0; this.gap = Math.min(RateGate.MAX_GAP, this.gap * 1.2 + 80); return ms; }
+    get waitMs() { return Math.max(0, this.pausedUntil - Date.now()); }
   }
 
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -321,33 +346,125 @@ window.__dt_run = async () => {
   async function openDM(userId) { let channelId = await resolveDMChannel(userId); if (!channelId) { window.open(`discord://-/users/${userId}`); return false; } navigateToChannel(channelId); return true; }
 
   const isMyMessage = m => m.author.id === ME.id && [0, 19, 20].includes(m.type);
-  async function fetchAllMyMessages(channelId) { const all = []; let lastId = null; while (true) { const url = new URL(`${BASE}/channels/${channelId}/messages`); url.searchParams.set("limit", "100"); if (lastId) url.searchParams.set("before", lastId); const r = await apiFetch(url.toString()); if (!r.ok) break; const batch = await r.json(); if (!batch.length) break; all.push(...batch.filter(isMyMessage)); lastId = batch.at(-1).id; if (batch.length < 100) break; } return all; }
   async function quickCountMyMessages(channelId) { try { const url = new URL(`${BASE}/channels/${channelId}/messages`); url.searchParams.set("limit", "100"); const r = await apiFetch(url.toString()); if (!r.ok) return 0; return (await r.json()).filter(isMyMessage).length; } catch { return 0; } }
 
-  async function deleteMyMessages(channelId, msgs, hooks = {}) {
-    const total = msgs.length; let deleted = 0, errors = 0, rateLimits = 0, lastErrorStatus = 0; const delay = new AdaptiveDelay(total);
-    for (const msg of msgs) {
-      if (hooks.isCancelled?.()) break;
-      let attempts403 = 0, attemptsOther = 0, done = false;
-      while (!done) {
-        let r; try { r = await fetch(`${BASE}/channels/${channelId}/messages/${msg.id}`, { method: "DELETE", headers: HEADS }); } catch (e) { await sleep(1500); if (++attemptsOther >= 2) { errors++; lastErrorStatus = -1; done = true; } continue; }
-        if (r.status === 204 || r.status === 404) { deleted++; delay.onSuccess(); done = true; }
-        else if (r.status === 403) { attempts403++; if (attempts403 < 3) await sleep(1500); else { errors++; lastErrorStatus = 403; done = true; } }
-        else if (r.status === 429) { rateLimits++; const body = await r.json().catch(() => ({})); delay.onRateLimit(body.retry_after ?? 1); hooks.onProgress?.(deleted, total, errors, rateLimits, delay.current); await sleep(delay.current); }
-        else { attemptsOther++; if (attemptsOther < 2) await sleep(2000); else { errors++; lastErrorStatus = r.status; done = true; } }
-      }
-      hooks.onProgress?.(deleted, total, errors, rateLimits, 0);
-      if (!hooks.isCancelled?.()) await sleep(delay.current);
+  // Streams the history page by page and turns it into two job queues:
+  //   msg   = one of YOUR messages to delete
+  //   react = one of YOUR reactions on someone else's message to remove
+  // Work starts on the first page instead of waiting for the whole history
+  // (GET, DELETE message and DELETE reaction all use separate buckets).
+  const emojiPath = em => encodeURIComponent(em.id ? `${em.name ?? '_'}:${em.id}` : em.name);
+  const reactionJobs = m => {
+    if (isMyMessage(m) || !m.reactions?.length) return [];
+    const out = [];
+    for (const rc of m.reactions) {
+      if (rc.me) out.push({ msgId: m.id, emoji: rc.emoji, burst: false });
+      if (rc.me_burst) out.push({ msgId: m.id, emoji: rc.emoji, burst: true });
     }
-    return { deleted, errors, rateLimits, total, cancelled: !!hooks.isCancelled?.(), lastErrorStatus };
+    return out;
+  };
+
+  function createJobFeed(isCancelled) {
+    const q = { msg: [], react: [] }, found = { msg: 0, react: 0 }; let finished = false, waiters = [];
+    const wake = () => { const w = waiters; waiters = []; w.forEach(f => f()); };
+    return {
+      found, get finished() { return finished; },
+      push(kind, jobs) { if (!jobs.length) return; q[kind].push(...jobs); found[kind] += jobs.length; wake(); },
+      finish() { finished = true; wake(); },
+      async next(kind) { while (true) { if (q[kind].length) return q[kind].shift(); if (finished || isCancelled?.()) return null; await new Promise(r => { waiters.push(r); setTimeout(r, 250); }); } },
+    };
   }
 
-  async function cleanChannelMessages(channel, progress, label) {
-    const msgs = await fetchAllMyMessages(channel.id);
-    if (!msgs.length) return { deleted: 0, total: 0, errors: 0, skipped: true, cancelled: false, lastErrorStatus: 0 };
-    progress?.setMode('clean');
-    const res = await deleteMyMessages(channel.id, msgs, { isCancelled: () => progress?.isCancelled() ?? false, onProgress: (done, total, errors, rateLimits, rateWait) => { if (!progress) return; progress.update(done, total, `🧹 ${label}`, errors); if (rateLimits > 0 && rateWait) progress.setRateLimit(rateWait, 0, 0); else progress.clearRateLimit(); } });
-    return { ...res, total: msgs.length };
+  function createHistoryFeed(channelId, isCancelled, { reactions = true } = {}) {
+    const feed = createJobFeed(isCancelled);
+    (async () => {
+      let lastId = null;
+      try {
+        while (!isCancelled?.()) {
+          const url = new URL(`${BASE}/channels/${channelId}/messages`); url.searchParams.set("limit", "100"); if (lastId) url.searchParams.set("before", lastId);
+          const r = await apiFetch(url.toString()); if (!r.ok) break;
+          const batch = await r.json(); if (!batch.length) break;
+          feed.push('msg', batch.filter(isMyMessage));
+          if (reactions) feed.push('react', batch.flatMap(reactionJobs));
+          lastId = batch.at(-1).id; if (batch.length < 100) break;
+        }
+      } catch {} finally { feed.finish(); }
+    })();
+    return feed;
+  }
+
+  const jobUrl = (channelId, kind, job) => kind === 'msg'
+    ? `${BASE}/channels/${channelId}/messages/${job.id}`
+    : `${BASE}/channels/${channelId}/messages/${job.msgId}/reactions/${emojiPath(job.emoji)}/@me${job.burst ? '?location=Message&burst=true' : ''}`;
+
+  async function runJobs(channelId, feed, hooks = {}) {
+    const isCancelled = () => !!hooks.isCancelled?.();
+    const t0 = Date.now(); let rateLimits = 0, lastErrorStatus = 0, lastReport = 0;
+    const st = { msg: { gate: new RateGate(), done: 0, err: 0, workers: 3, failed: [] }, react: { gate: new RateGate(), done: 0, err: 0, workers: 2, failed: [] } };
+    const report = (force = false) => {
+      const now = Date.now(); if (!force && now - lastReport < 120) return; lastReport = now;
+      const secs = Math.max(1, (now - t0) / 1000);
+      hooks.onProgress?.({ deleted: st.msg.done, found: feed.found.msg, errors: st.msg.err, reactDone: st.react.done, reactFound: feed.found.react, reactErr: st.react.err, scanning: !feed.finished, rateLimits, waitMs: Math.max(st.msg.gate.waitMs, st.react.gate.waitMs), rate: (st.msg.done + st.react.done) / secs });
+    };
+    const runOne = async (kind, job) => {
+      const gate = st[kind].gate;
+      for (let attempt = 0; attempt < 8; attempt++) {
+        if (!(await gate.acquire(isCancelled))) return 'cancel';
+        let r; try { r = await fetch(jobUrl(channelId, kind, job), { method: 'DELETE', headers: { Authorization: TOKEN } }); }
+        catch { gate.release(null); await waitCancellable(1000, isCancelled); continue; }
+        gate.release(r);
+        if (r.status === 204 || r.status === 200 || r.status === 404) { gate.ok(); return 'ok'; }
+        if (r.status === 429) { rateLimits++; const body = await r.json().catch(() => ({})); gate.hit(body.retry_after ?? (Number(r.headers.get('retry-after')) || 1)); report(true); continue; }
+        if (r.status >= 500) { await waitCancellable(800 * (attempt + 1), isCancelled); continue; }
+        lastErrorStatus = r.status; if (r.status === 403) st[kind].failed.push(job); return 'err'; // 403 / 400: no access or blocked, retrying won't help
+      }
+      lastErrorStatus = lastErrorStatus || 429; return 'err';
+    };
+    const worker = kind => async () => { while (!isCancelled()) { const job = await feed.next(kind); if (!job) return; const res = await runOne(kind, job); if (res === 'cancel') return; if (res === 'ok') st[kind].done++; else st[kind].err++; report(); } };
+    await Promise.all(['msg', 'react'].flatMap(k => Array.from({ length: st[k].workers }, worker(k))));
+    report(true);
+    const elapsed = (Date.now() - t0) / 1000;
+    if (st.msg.done || st.react.done) console.log(`🧹 ${st.msg.done} msg + ${st.react.done} reactions in ${elapsed.toFixed(1)}s (${((st.msg.done + st.react.done) / Math.max(1, elapsed)).toFixed(2)}/s, ${rateLimits} rate limits)`);
+    return { deleted: st.msg.done, errors: st.msg.err, total: feed.found.msg, reactions: st.react.done, reactionsTotal: feed.found.react, reactionErrors: st.react.err, failedReactions: st.react.failed, rateLimits, cancelled: isCancelled(), lastErrorStatus };
+  }
+
+  const cleanProgressHook = (progress, label) => { let modeSet = false; return p => {
+    if (!progress) return;
+    if (!modeSet) { progress.setMode('clean'); modeSet = true; }
+    const left = (p.found - p.deleted - p.errors) + (p.reactFound - p.reactDone - p.reactErr);
+    const react = p.reactFound ? ` · 💔 ${p.reactDone}/${p.reactFound} reactions` : '';
+    const extra = p.scanning ? ' · scanning…' : (p.rate > 0 && left > 0 ? ` · ETA ${fmtEta(left / p.rate)}` : '');
+    progress.update(p.deleted, p.found, `🧹 ${label}${react} · ⚡ ${p.rate.toFixed(1)}/s${extra}`, p.errors + p.reactErr);
+    if (p.waitMs > 0) progress.setRateLimit(p.waitMs, 0, 0); else progress.clearRateLimit();
+  }; };
+
+  // Deletes your messages AND removes your reactions on the other person's messages.
+  // blockedUserId: if reactions are refused because that user is blocked, the script
+  // unblocks them, removes the remaining reactions, then blocks them again.
+  async function cleanChannelMessages(channel, progress, label, { blockedUserId = null, reblock = true } = {}) {
+    const isCancelled = () => progress?.isCancelled() ?? false;
+    const onProgress = cleanProgressHook(progress, label);
+    const res = await runJobs(channel.id, createHistoryFeed(channel.id, isCancelled), { isCancelled, onProgress });
+    if (blockedUserId && res.failedReactions.length && !res.cancelled) {
+      const jobs = res.failedReactions;
+      progress?.update?.(res.deleted, res.total, `🔓 ${label} · unblocking to remove ${jobs.length} reaction(s)…`, 0);
+      if (await removeFriendAPI(blockedUserId)) {
+        let retry = null;
+        try {
+          await sleep(400);
+          const feed = createJobFeed(isCancelled); feed.push('react', jobs); feed.finish();
+          retry = await runJobs(channel.id, feed, { isCancelled, onProgress: p => onProgress({ ...p, deleted: res.deleted, found: res.total, errors: res.errors, reactDone: res.reactions + p.reactDone, reactFound: res.reactionsTotal, reactErr: p.reactErr }) });
+        } finally {
+          let reblocked = !reblock;
+          for (let i = 0; i < 4 && !reblocked; i++) { try { reblocked = await blockUserAPI(blockedUserId); } catch {} if (!reblocked) await sleep(1500); }
+          if (!reblocked) console.warn(`⚠️ Could not re-block ${label} (${blockedUserId}). Block them again manually!`);
+          res.reblockFailed = !reblocked;
+        }
+        if (retry) { res.reactions += retry.reactions; res.reactionErrors = retry.reactionErrors; res.cancelled = retry.cancelled; }
+      }
+    }
+    if (!res.total && !res.reactionsTotal) return { ...res, deleted: 0, total: 0, errors: 0, skipped: true };
+    return res;
   }
 
   // DELETE on a relationship = unfriend / unblock / ignore or cancel a request
@@ -820,7 +937,7 @@ async function leaveGuildAPI(guildId, attempt = 0) {
       <div class="dt-badges">${badges}</div>
       <div class="dt-actions">
         <button class="dt-dm" title="Open DM"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="7" y1="17" x2="17" y2="7"/><polyline points="7 7 17 7 17 17"/></svg></button>
-        <button class="dt-cl" title="Clean your messages (click twice)">🧹 Clean</button>
+        <button class="dt-cl" title="Delete your messages + your reactions (click twice)">🧹 Clean</button>
         <button class="dt-ab danger dt-bk" title="Block">🚫</button>
         <button class="dt-rm" title="Remove friend (click twice)">🗑 Remove</button>
       </div>
@@ -852,7 +969,7 @@ async function leaveGuildAPI(guildId, attempt = 0) {
     const title = individualName ? `Remove ${esc(individualName)}?` : `Remove ${count} friend${count > 1 ? 's' : ''}?`;
     const baseMsg = individualName ? `You're about to permanently remove <b style="color:#fff">${esc(individualName)}</b>.` : `You're about to permanently remove <b style="color:#fff">${count}</b> friends.`;
     if (!hasMessages) return await choiceDialog({ title, message: `${baseMsg}<br><br><span style="color:#949ba4;font-size:12px">💡 No messages from you.</span><br><br><span style="color:#faa61a">⚠️ Cannot be undone.</span>`, choices: [{ label: 'Cancel', value: 'cancel' }, { label: '🗑 Remove', value: 'plain', danger: true }] });
-    const msgLine = individualName ? `Also <b style="color:#fff">delete your DM messages</b> (${totalMsgCount ?? count}+)?` : `Also <b style="color:#fff">delete your DM messages</b>?<br><span style="color:#949ba4;font-size:12px">${totalMsgCount} message(s) found.</span>`;
+    const msgLine = individualName ? `Also <b style="color:#fff">delete your DM messages + reactions</b> (${totalMsgCount ?? count}+)?` : `Also <b style="color:#fff">delete your DM messages + reactions</b>?<br><span style="color:#949ba4;font-size:12px">${totalMsgCount} message(s) found.</span>`;
     return await choiceDialog({ title, message: `${baseMsg}<br><br>${msgLine}<br><br><span style="color:#faa61a">⚠️ Cannot be undone.</span>`, choices: [{ label: 'Cancel', value: 'cancel' }, { label: '🗑 Remove only', value: 'plain' }, { label: '🧹 Clean DMs + remove', value: 'clean', danger: true }] });
   }
   async function removeOneFriend(id, btn, row) {
@@ -879,9 +996,9 @@ async function leaveGuildAPI(guildId, attempt = 0) {
     if (btn) { btn.classList.add('loading'); btn.textContent = '…'; } statusEl.textContent = `🧹 Cleaning DM with ${name}…`;
     const wasOpen = dmChannelByUserId.has(id); const progress = createProgressOverlay('clean'); let res = null; try { res = await cleanDMWithFriend(f, progress); } catch {}
     if (res?.skipped) progress.remove(); else progress.finish(res?.deleted ?? 0, res?.total ?? 0, res?.errors ?? 0, res?.cancelled ?? false);
-    if (!wasOpen) { const chId = dmChannelByUserId.get(id); if (chId) { await closeDMChannel(chId); dmChannelByUserId.delete(id); } }
+    if (!res?.cancelled || !wasOpen) { const chId = dmChannelByUserId.get(id); if (chId && await closeDMChannel(chId)) { dmChannelByUserId.delete(id); tempChannels.delete(id); } }
     busy = false; if (!box.isConnected) return; if (btn?.isConnected) { btn.classList.remove('loading'); btn.textContent = '🧹 Clean'; }
-    let msg; if (res?.cancelled) msg = `⛔ Cancelled.`; else if (res?.errors > 0) msg = `⚠️ ${res.errors} errors.`; else if (res?.deleted > 0) msg = `✅ ${res.deleted} deleted.`; else msg = `ℹ️ 0 message.`; updateFriendFooter(msg);
+    let msg; if (res?.cancelled) msg = `⛔ Cancelled.`; else if (res?.errors > 0) msg = `⚠️ ${res.errors} errors.`; else if (res?.deleted > 0 || res?.reactions > 0) msg = `✅ ${res.deleted} deleted${res.reactions ? ` · 💔 ${res.reactions} reactions` : ''}.`; else msg = `ℹ️ 0 message.`; updateFriendFooter(msg);
   }
 
   fListEl.addEventListener('click', async e => {
@@ -937,7 +1054,7 @@ async function leaveGuildAPI(guildId, attempt = 0) {
   async function askGroupChoice({ count, totalMsgCount, individualName }) {
     const found = individualName ? count : totalMsgCount; const title = individualName ? `Leave ${individualName}?` : `Leave ${count} group${count > 1 ? 's' : ''}?`; const baseMsg = individualName ? `You're about to leave <b style="color:#fff">${esc(individualName)}</b>.` : `You're about to leave <b style="color:#fff">${count}</b> groups.`;
     const hint = found > 0 ? `At least <b style="color:#fff">${found}</b> message${found > 1 ? 's' : ''} from you.` : `No message from you among the latest 100.`;
-    return await choiceDialog({ title, message: `${baseMsg}<br><br>Also <b style="color:#fff">delete your messages</b> before leaving?<br><span style="color:#949ba4;font-size:12px">${hint}<br>Must be deleted <i>before</i> leaving.</span><br><br><span style="color:#faa61a">⚠️ Cannot be undone.</span>`, choices: [{ label: 'Cancel', value: 'cancel' }, { label: '🚪 Leave only', value: 'plain' }, { label: '🧹 Delete + leave', value: 'clean', danger: true }] });
+    return await choiceDialog({ title, message: `${baseMsg}<br><br>Also <b style="color:#fff">delete your messages + reactions</b> before leaving?<br><span style="color:#949ba4;font-size:12px">${hint}<br>Must be deleted <i>before</i> leaving.</span><br><br><span style="color:#faa61a">⚠️ Cannot be undone.</span>`, choices: [{ label: 'Cancel', value: 'cancel' }, { label: '🚪 Leave only', value: 'plain' }, { label: '🧹 Delete + leave', value: 'clean', danger: true }] });
   }
   async function cleanGroupMessages(group, progress) { return await cleanChannelMessages(group, progress, group.name); }
   async function leaveOneGroupWithChoice(group, silent) {
@@ -1434,11 +1551,16 @@ async function leaveGuildAPI(guildId, attempt = 0) {
       let ch = openCh();
       if (!ch && e.user) ch = await resolveDMChannel(e.id, true);
       if (ch) {
-        const r = await cleanChannelMessages({ id: ch }, progress, e.name);
+        const r = await cleanChannelMessages({ id: ch }, progress, e.name, { blockedUserId: e.kind === 'blocked' ? e.id : null, reblock: act !== 'unblock' });
+        res.reactions = r.reactions || 0; if (r.reblockFailed) res.msg = 'could not re-block, do it manually';
         res.deleted = r.deleted || 0; res.cleanTotal = r.total || 0; res.cleanErrors = r.errors || 0;
         if (r.cancelled) { res.cancelled = true; await cleanupTempChannels(); return res; }
       }
-      if (act === 'clean') { await cleanupTempChannels(); res.ok = true; hist({ kind: 'clean', target: e.kind }); return res; }
+      if (act === 'clean') {
+        let dmClosed = false;
+        if (ch && e.kind !== 'group') { dmClosed = await closeDMChannel(ch); if (dmClosed) dropDM(e.id); }
+        await cleanupTempChannels(); res.ok = true; hist({ kind: 'clean', target: e.kind, dmClosed }); return res;
+      }
     }
 
     // 2) The action itself
@@ -1510,7 +1632,7 @@ async function leaveGuildAPI(guildId, attempt = 0) {
     else if (n === 1) hint = `No open DM (old messages may still exist, cleaning will check).`;
     const verb = ACTIONS[act].label;
     const extra = act === 'block' ? `<br><span style="color:#949ba4;font-size:12px">Blocking also removes the friendship / request, and they can't DM you anymore. You can unblock later from the All tab.</span>` : '';
-    return await choiceDialog({ title, message: `${hint}${extra}<br><br>Delete <b style="color:#fff">your messages</b> first? It has to be done <i>before</i>, after that the DM is closed.<br><br><span style="color:#faa61a">⚠️ Message deletion cannot be undone.</span>`, choices: [{ label: 'Cancel', value: null }, { label: `${ACTIONS[act].icon} ${verb} only`, value: 'plain', danger: act !== 'unblock' }, { label: `🧹 Clean DMs + ${verb.toLowerCase()}`, value: 'clean', danger: true }] });
+    return await choiceDialog({ title, message: `${hint}${extra}<br><br>Delete <b style="color:#fff">your messages + your reactions</b> first? It has to be done <i>before</i>, after that the DM is closed.<br><br><span style="color:#faa61a">⚠️ Message deletion cannot be undone.</span>`, choices: [{ label: 'Cancel', value: null }, { label: `${ACTIONS[act].icon} ${verb} only`, value: 'plain', danger: act !== 'unblock' }, { label: `🧹 Clean DMs + ${verb.toLowerCase()}`, value: 'clean', danger: true }] });
   }
 
   // One entry, triggered from a row button
@@ -1530,7 +1652,7 @@ async function leaveGuildAPI(guildId, attempt = 0) {
     if (progress) { if (!res.cleanTotal && !res.cancelled) progress.remove(); else progress.finish(res.deleted, res.cleanTotal, res.cleanErrors, res.cancelled); }
     busy = false; if (res.ok) selectedAll.delete(e.key);
     if (!box.isConnected) return;
-    refreshAfterChange(res.cancelled ? '⛔ Cancelled.' : res.ok ? `✅ ${e.name} ${ACTIONS[act].done}${res.deleted ? ` · 🧹 ${res.deleted} msg` : ''}` : `⚠️ ${e.name}: ${res.msg}`);
+    refreshAfterChange(res.cancelled ? '⛔ Cancelled.' : res.ok ? `✅ ${e.name} ${ACTIONS[act].done}${res.deleted ? ` · 🧹 ${res.deleted} msg` : ''}${res.reactions ? ` · 💔 ${res.reactions} reactions` : ''}${res.msg ? ` · ⚠️ ${res.msg}` : ''}` : `⚠️ ${e.name}: ${res.msg}`);
   }
 
   // Many entries, same action
@@ -1548,7 +1670,7 @@ async function leaveGuildAPI(guildId, attempt = 0) {
       msgs += res.deleted || 0;
       if (res.ok) { ok++; selectedAll.delete(e.key); } else { err++; console.warn(`⚠️ ${a.label} failed for ${e.name}:`, res.msg); }
       progress.setMode(a.mode); progress.setGlobal(ok, n, '', err);
-      await sleep((act === 'clean' ? 300 : 800) + Math.random() * 400);
+      await sleep(act === 'clean' ? 80 : 800 + Math.random() * 400);
     }
     await cleanupTempChannels();
     cancelled = cancelled || progress.isCancelled(); progress.setMode(a.mode); progress.finish(ok, n, err, cancelled); busy = false;
@@ -1700,7 +1822,7 @@ async function leaveGuildAPI(guildId, attempt = 0) {
     if (h.kind === 'block') { tags.push(`<span class="dt-hist-tag friend">🚫 Blocked</span>`); if (h.was === 'friend') tags.push(`<span class="dt-hist-tag orange">👤 was a friend</span>`); else if (h.was === 'incoming' || h.was === 'outgoing') tags.push(`<span class="dt-hist-tag orange">⏳ had a request</span>`); }
     else if (h.kind === 'unblock') tags.push(`<span class="dt-hist-tag green">🔓 Unblocked</span>`);
     else if (h.kind === 'request') tags.push(h.result === 'accepted' ? `<span class="dt-hist-tag green">✓ Request accepted</span>` : `<span class="dt-hist-tag grey">✕ Request ${esc(h.result)}</span>`);
-    else if (h.kind === 'clean') tags.push(`<span class="dt-hist-tag">🧹 Messages cleaned</span>`);
+    else if (h.kind === 'clean') { tags.push(`<span class="dt-hist-tag">🧹 Messages cleaned</span>`); if (h.dmClosed) tags.push(`<span class="dt-hist-tag">👋 Closed</span>`); }
     if (h.dmDeleted > 0) tags.push(`<span class="dt-hist-tag green">🧹 ${h.dmDeleted} msg</span>`);
     if (h.dmClosed) tags.push(`<span class="dt-hist-tag">👋 Closed</span>`);
     const av = h.avatarUrl ? `<img class="dt-av" src="${h.avatarUrl}" style="cursor:${isUser ? 'pointer' : 'default'}" loading="lazy" alt="" onerror="this.style.opacity=.4">` : `<div class="dt-av dt-av-ph" style="cursor:default">👥</div>`;
@@ -1786,7 +1908,7 @@ async function leaveGuildAPI(guildId, attempt = 0) {
 
   async function bulkCleanNotFriends() {
     if (!selectedNotFriends.size) return; const targets = notFriends.filter(n => selectedNotFriends.has(n.id)), n = targets.length;
-    const v = await choiceDialog({ title: `Clean ${n} DM(s)?`, message: `Delete your messages and <b>close</b> them.<br><br><span style="color:#faa61a">⚠️ Cannot be undone.</span>`, choices: [{ label: 'Cancel', value: 'cancel' }, { label: '🧹 Clean + close', value: 'go', danger: true }] }); if (v !== 'go') return;
+    const v = await choiceDialog({ title: `Clean ${n} DM(s)?`, message: `Delete your messages + reactions and <b>close</b> them.<br><br><span style="color:#faa61a">⚠️ Cannot be undone.</span>`, choices: [{ label: 'Cancel', value: 'cancel' }, { label: '🧹 Clean + close', value: 'go', danger: true }] }); if (v !== 'go') return;
     busy = true; delBtn.disabled = true; const progress = createProgressOverlay('clean'); progress.setGlobal(0, n, '', 0);
     let ok = 0, errors = 0, msgsDeleted = 0, closedCount = 0, cancelledMidway = false; const startTime = Date.now();
     for (const nf of targets) {
@@ -1866,7 +1988,7 @@ async function leaveGuildAPI(guildId, attempt = 0) {
     }
   })();
 
-  console.log('%c✅ Discord Tools v1.5.1 ready · All tab + block / unblock', 'color:green;font-weight:bold;font-size:16px');
+  console.log('%c✅ Discord Tools v1.6.0 ready · fast wipe + reactions + auto-close DMs', 'color:green;font-weight:bold;font-size:16px');
 };
 
 // Auto-run on first load

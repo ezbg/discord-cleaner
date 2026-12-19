@@ -6,7 +6,7 @@
 
 A userscript that adds a native-looking panel right inside Discord Web.
 
-![Version](https://img.shields.io/badge/version-1.5.1-5865f2?style=flat-square)
+![Version](https://img.shields.io/badge/version-1.6.0-5865f2?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-Discord%20Web-5865f2?style=flat-square)
 ![Language](https://img.shields.io/badge/language-JavaScript-f7df1e?style=flat-square)
 
@@ -46,7 +46,7 @@ A userscript that adds a native-looking panel right inside Discord Web.
 - **No ghost DMs**: DMs the script opens just to count or delete messages are closed again afterwards.
 - **Native look** — same fonts, colors, hover states as Discord.
 - **Live presence** — 🟢 🟡 🔴 ⚫ refreshed every 15s on each avatar.
-- **Smart rate-limiting** — adaptive delays, no manual waiting on `429`s.
+- **Fast message wipe** — paced on Discord's own rate-limit headers (no fixed delay), up to 3 deletes in flight, deletion starts while history is still loading, live speed + ETA.
 - **Real-time feedback** — progress bars, per-conversation counters.
 - **Zero dependencies** — pure vanilla JS, no build step.
 
