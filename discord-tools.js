@@ -1,7 +1,7 @@
 // ============================================================
-//  Discord Tools — v1.5.2
-//  ✨ New: "All" tab (everything in one place), block / unblock,
-//         friend requests, bulk action menu, JSON backup export
+//  Discord Tools v1.6.1
+//  ✨ New: fast message wipe (paced on rate-limit headers), removes
+//         your reactions too, cleaned DMs are closed automatically
 // ============================================================
 window.__dt_run = async () => {
   // A second paste (or the reload button) first stops the previous instance: requests, timers, listeners, panel.
@@ -109,10 +109,13 @@ window.__dt_run = async () => {
     while (!isDead() && !isStopped()) { const left = end - Date.now(); if (left <= 0) return; await sleep(Math.min(200, left)); }
   }
 
+  let globalHold = 0; // Discord's account-wide limit (`global: true`): nothing at all is sent before this time
+
   // `force` lets the final cleanup run after the panel is closed.
   async function apiFetch(url, { force = false, ...opts } = {}, onWait = null, isStopped = () => false) {
     const MAX = 8, stopped = () => !force && (isDead() || isStopped());
     for (let attempt = 0; attempt < MAX; attempt++) {
+      if (globalHold > Date.now()) await pause(globalHold - Date.now(), isStopped);
       if (stopped()) throw stopError();
       let r;
       try { r = await fetch(url, { headers: HEADS, ...(force ? {} : { signal: abort.signal }), ...opts }); }
@@ -121,6 +124,7 @@ window.__dt_run = async () => {
       if (r.status === 429) {
         const body = await r.json().catch(() => ({}));
         const waitMs = Math.ceil(retryAfterMs(r, body) + 400 + Math.random() * 400);
+        if (body?.global) globalHold = Math.max(globalHold, Date.now() + waitMs);
         if (onWait) onWait({ waitMs, attempt: attempt + 1, max: MAX });
         await (force ? sleep(waitMs) : pause(waitMs, isStopped));
         continue;
@@ -130,68 +134,157 @@ window.__dt_run = async () => {
     throw new Error(`Rate limited after ${MAX} attempts`);
   }
 
-  class AdaptiveDelay {
-    #delay; #floor;
-    static MAX = 8000; static STEP_DOWN_DELAY = 20; static STEP_DOWN_FLOOR = 10; static STEP_UP_FLOOR = 400;
-    constructor(total) { this.#floor = Math.round(Math.min(2000, Math.max(600, 500 + total * 2))); this.#delay = Math.round(Math.min(2500, Math.max(800, 700 + total * 2.5))); }
-    onSuccess() { this.#floor = Math.max(500, this.#floor - AdaptiveDelay.STEP_DOWN_FLOOR); this.#delay = Math.max(this.#floor, this.#delay - AdaptiveDelay.STEP_DOWN_DELAY); }
-    onRateLimit(retrySec) { this.#floor = Math.min(AdaptiveDelay.MAX - 600, this.#floor + AdaptiveDelay.STEP_UP_FLOOR); this.#delay = Math.min(AdaptiveDelay.MAX, Math.max(retrySec * 1000 + 800, this.#floor + 600)); }
-    get current() { return this.#delay; }
+  // Paces deletes on Discord's own X-RateLimit headers: sends while the bucket has room, waits for its reset when it is empty.
+  // `hold` is shared by every parallel request of a clean: one 429 pauses them all for at least the time asked.
+  // The gap slows down after a 429, for the limits that never show up in the headers.
+  class RateGate {
+    remaining = 1; limit = 1; resetAt = 0; inflight = 0; lastSend = 0; gap = 0;
+    static MAX_INFLIGHT = 3; static MAX_GAP = 3000; static BLIND_GAP = 800;
+    constructor(hold = { until: 0 }) { this.hold = hold; }
+    async acquire(isStopped) {
+      while (!isStopped()) {
+        const now = Date.now(), held = Math.max(this.hold.until, globalHold);
+        if (held > now) { await sleep(Math.min(100, held - now)); continue; }
+        if (this.remaining <= 0) { if (this.resetAt > now) { await sleep(Math.min(100, this.resetAt - now)); continue; } if (this.inflight === 0) this.remaining = 1; else { await sleep(15); continue; } }
+        if (this.inflight >= Math.min(RateGate.MAX_INFLIGHT, Math.max(1, this.limit))) { await sleep(15); continue; }
+        const nextAt = this.lastSend + this.gap;
+        if (nextAt > now) { await sleep(Math.min(100, nextAt - now)); continue; }
+        this.remaining--; this.inflight++; this.lastSend = now; return true;
+      }
+      return false;
+    }
+    release(r) {
+      this.inflight = Math.max(0, this.inflight - 1);
+      if (!r) return;
+      const lim = Number(r.headers.get('x-ratelimit-limit')), rem = r.headers.get('x-ratelimit-remaining'), after = Number(r.headers.get('x-ratelimit-reset-after'));
+      if (lim > 0) this.limit = lim;
+      if (rem !== null) { this.remaining = Math.max(0, Number(rem) - this.inflight); if (after >= 0) this.resetAt = Math.max(this.resetAt, Date.now() + after * 1000 + 25); }
+      else { this.remaining = 0; this.resetAt = Date.now() + RateGate.BLIND_GAP; } // no headers to go by: slow, one at a time
+    }
+    ok() { this.gap = Math.max(0, this.gap * 0.995 - 1); }
+    hit(waitMs) { this.hold.until = Math.max(this.hold.until, Date.now() + waitMs + 60 + Math.random() * 120); this.remaining = 0; this.gap = Math.min(RateGate.MAX_GAP, this.gap * 1.2 + 80); }
   }
+  const fmtEta = sec => { sec = Math.max(0, Math.round(sec)); if (sec < 60) return `${sec}s`; if (sec < 3600) return `${Math.floor(sec / 60)}m${String(sec % 60).padStart(2, '0')}`; return `${Math.floor(sec / 3600)}h${String(Math.floor(sec % 3600 / 60)).padStart(2, '0')}`; };
 
   const isMyMessage = m => m.author.id === ME.id && [0, 19, 20].includes(m.type);
-  // `complete: false` means a page could not be read: the caller must not act as if the conversation was empty.
-  async function fetchAllMyMessages(channelId, { isStopped = () => false, onWait = null } = {}) {
-    const msgs = []; let lastId = null;
-    const out = (complete, status = 0) => ({ msgs, complete, status, cancelled: isStopped() || isDead() });
+  const emojiPath = em => encodeURIComponent(em.id ? `${em.name ?? '_'}:${em.id}` : em.name);
+  // Your reactions on other people's messages (those on your own messages go away with them)
+  const reactionJobs = m => isMyMessage(m) ? [] : (m.reactions || []).flatMap(rc => [
+    ...(rc.me ? [{ msgId: m.id, emoji: rc.emoji, burst: false }] : []),
+    ...(rc.me_burst ? [{ msgId: m.id, emoji: rc.emoji, burst: true }] : []),
+  ]);
+  const jobUrl = (channelId, kind, job) => kind === 'msg'
+    ? `${BASE}/channels/${channelId}/messages/${job.id}`
+    : `${BASE}/channels/${channelId}/messages/${job.msgId}/reactions/${emojiPath(job.emoji)}/@me${job.burst ? '?location=Message&burst=true' : ''}`;
+
+  function createJobFeed(isStopped) {
+    const q = { msg: [], react: [] }, found = { msg: 0, react: 0 }; let waiters = [];
+    const wake = () => { const w = waiters; waiters = []; w.forEach(f => f()); };
+    return {
+      found, finished: false, complete: true, status: 0,
+      push(kind, jobs) { if (!jobs.length) return; q[kind].push(...jobs); found[kind] += jobs.length; wake(); },
+      finish(complete = true, status = 0) { this.finished = true; this.complete = complete; this.status = status; wake(); },
+      async next(kind) { while (!isStopped()) { if (q[kind].length) return q[kind].shift(); if (this.finished) return null; await new Promise(done => { waiters.push(done); sleep(250).then(done); }); } return null; },
+    };
+  }
+
+  // Reads the history page by page while the deletion already runs on what was found.
+  // `complete: false` means a page could not be read: the caller must not act as if everything was cleaned.
+  async function readHistory(channelId, feed, { isStopped, hold }) {
+    let lastId = null;
     try {
       while (true) {
+        while (hold.until > Date.now() && !isStopped()) await pause(hold.until - Date.now(), isStopped);
         const url = new URL(`${BASE}/channels/${channelId}/messages`); url.searchParams.set("limit", "100"); if (lastId) url.searchParams.set("before", lastId);
-        const r = await apiFetch(url.toString(), {}, onWait, isStopped);
-        if (r.status === 404) return out(true, 404);
-        if (!r.ok) return out(false, r.status);
-        const batch = await r.json(); if (!batch.length) return out(true);
-        msgs.push(...batch.filter(isMyMessage)); lastId = batch.at(-1).id;
-        if (batch.length < 100) return out(true);
+        const r = await apiFetch(url.toString(), {}, ({ waitMs }) => { hold.until = Math.max(hold.until, Date.now() + waitMs); }, isStopped);
+        if (r.status === 404) return feed.finish(true, 404);
+        if (!r.ok) return feed.finish(false, r.status);
+        const batch = await r.json(); if (!batch.length) return feed.finish();
+        feed.push('msg', batch.filter(isMyMessage)); feed.push('react', batch.flatMap(reactionJobs));
+        lastId = batch.at(-1).id; if (batch.length < 100) return feed.finish();
       }
-    } catch { return out(false, -1); }
+    } catch { feed.finish(false, -1); }
   }
 
-  async function deleteMyMessages(channelId, msgs, hooks = {}) {
-    const total = msgs.length; let deleted = 0, errors = 0, rateLimits = 0, lastErrorStatus = 0, offline = 0; const delay = new AdaptiveDelay(total);
-    const stopped = () => isDead() || !!hooks.isCancelled?.();
-    for (const msg of msgs) {
-      if (stopped()) break;
-      let attempts403 = 0, attemptsOther = 0, done = false;
-      while (!done && !stopped()) {
-        let r; try { r = await fetch(`${BASE}/channels/${channelId}/messages/${msg.id}`, { method: "DELETE", headers: HEADS, signal: abort.signal }); offline = 0; } catch (e) { if (stopped()) break; await pause(1500, stopped); if (++attemptsOther >= 2) { errors++; offline++; lastErrorStatus = -1; done = true; } continue; }
-        if (r.status === 204 || r.status === 404) { deleted++; delay.onSuccess(); done = true; }
-        else if (r.status === 401) { authLost = true; lastErrorStatus = 401; }
-        else if (r.status === 403) { attempts403++; if (attempts403 < 3) await pause(1500, stopped); else { errors++; lastErrorStatus = 403; done = true; } }
-        else if (r.status === 429) { rateLimits++; const wait = retryAfterMs(r, await r.json().catch(() => ({}))); delay.onRateLimit(wait / 1000); const ms = Math.max(wait + 400, delay.current); hooks.onProgress?.(deleted, total, errors, rateLimits, ms); await pause(ms, stopped); }
-        else { attemptsOther++; if (attemptsOther < 2) await pause(2000, stopped); else { errors++; lastErrorStatus = r.status; done = true; } }
+  async function runJobs(channelId, feed, { isStopped, onProgress = null, hold = { until: 0 } }) {
+    const t0 = Date.now(); let rateLimits = 0, lastErrorStatus = 0, lastReport = 0, offline = 0;
+    const lost = () => offline >= 6; // connection lost: give up instead of failing the rest one by one
+    const stopped = () => isStopped() || lost();
+    const st = { msg: { gate: new RateGate(hold), done: 0, err: 0, workers: 3, refused: [] }, react: { gate: new RateGate(hold), done: 0, err: 0, workers: 2, refused: [] } };
+    const report = (force = false) => {
+      const now = Date.now(); if (!onProgress || (!force && now - lastReport < 120)) return; lastReport = now;
+      onProgress({ deleted: st.msg.done, found: feed.found.msg, errors: st.msg.err, reactDone: st.react.done, reactFound: feed.found.react, reactErr: st.react.err, scanning: !feed.finished, waitMs: Math.max(0, Math.max(hold.until, globalHold) - now), rate: (st.msg.done + st.react.done) / Math.max(1, (now - t0) / 1000) });
+    };
+    const runOne = async (kind, job) => {
+      const gate = st[kind].gate; let tries = 0;
+      while (await gate.acquire(stopped)) {
+        let r; try { r = await fetch(jobUrl(channelId, kind, job), { method: 'DELETE', headers: { Authorization: TOKEN }, signal: abort.signal }); }
+        catch { gate.release(null); offline++; lastErrorStatus = -1; await pause(1500, stopped); continue; }
+        gate.release(r); offline = 0;
+        if (r.ok || r.status === 404) { gate.ok(); return 'ok'; }
+        if (r.status === 401) { authLost = true; lastErrorStatus = 401; return null; }
+        if (r.status === 429) { rateLimits++; const body = await r.json().catch(() => ({})), wait = retryAfterMs(r, body); gate.hit(wait); if (body?.global) globalHold = Math.max(globalHold, hold.until); report(true); continue; }
+        lastErrorStatus = r.status;
+        if (r.status >= 500 && ++tries < 3) { await pause(800 * tries, stopped); continue; }
+        if (r.status === 403) st[kind].refused.push(job);
+        return 'err'; // 400 / 403: no access or blocked, retrying won't help
       }
-      // Connection lost: give up now and count the rest as not deleted, instead of failing them one by one.
-      if (offline >= 3) { errors = total - deleted; break; }
-      hooks.onProgress?.(deleted, total, errors, rateLimits, 0);
-      await pause(delay.current, stopped);
+      return null; // stopped before an answer: neither done nor refused
+    };
+    const worker = async kind => { let job; while (!stopped() && (job = await feed.next(kind))) { const res = await runOne(kind, job); if (res === 'ok') st[kind].done++; else if (res === 'err') st[kind].err++; report(); } };
+    await Promise.all(['msg', 'react'].flatMap(k => Array.from({ length: st[k].workers }, () => worker(k))));
+    if (lost()) { st.msg.err = feed.found.msg - st.msg.done; st.react.err = feed.found.react - st.react.done; }
+    report(true);
+    return { deleted: st.msg.done, total: feed.found.msg, messageErrors: st.msg.err, reactions: st.react.done, reactionsTotal: feed.found.react, reactionErrors: st.react.err, refusedReactions: st.react.refused, rateLimits, cancelled: isStopped(), lost: lost(), lastErrorStatus };
+  }
+
+  // Deletes your messages and removes your reactions. `errors > 0` = something of yours is still there; `unread` = part of the history could not be read.
+  // `blockedUserId`: Discord refuses reaction changes with someone you blocked. The user is asked before a short unblock, and the block always comes back.
+  async function cleanChannelMessages(channel, progress, label, { blockedUserId = null } = {}) {
+    const isStopped = () => isDead() || !!progress?.isCancelled(), hold = { until: 0 };
+    let modeSet = false;
+    const onProgress = p => {
+      if (!progress) return;
+      if (!modeSet) { progress.setMode('clean'); modeSet = true; }
+      const left = (p.found - p.deleted - p.errors) + (p.reactFound - p.reactDone - p.reactErr);
+      const react = p.reactFound ? ` · 💔 ${p.reactDone}/${p.reactFound} reactions` : '';
+      const extra = p.scanning ? ' · scanning…' : (p.rate > 0 && left > 0 ? ` · ETA ${fmtEta(left / p.rate)}` : '');
+      progress.update(p.deleted, p.found, `🧹 ${label}${react} · ⚡ ${p.rate.toFixed(1)}/s${extra}`, p.errors + p.reactErr);
+      if (p.waitMs > 0) progress.setRateLimit(p.waitMs, 0, 0); else progress.clearRateLimit();
+    };
+    const feed = createJobFeed(isStopped), controls = { stop: false }, reading = readHistory(channel.id, feed, { isStopped: () => controls.stop || isStopped(), hold });
+    const res = await runJobs(channel.id, feed, { isStopped, onProgress, hold });
+    controls.stop = true; await reading;
+    if (blockedUserId && res.refusedReactions.length && !res.cancelled && !res.lost) {
+      const jobs = res.refusedReactions, n = jobs.length;
+      const go = await choiceDialog({ title: `💔 ${n} reaction${n > 1 ? 's' : ''} left with ${label}`, message: `Discord refuses to remove reactions while <b style="color:#fff">${esc(label)}</b> is blocked. Unblock them for a moment, remove the reactions, then block them again?<br><br><span style="color:#faa61a">⚠️ They can message you until the block is back. Don't close the tab meanwhile.</span>`, choices: [{ label: 'Keep the reactions', value: null }, { label: '🔓 Unblock, remove, block again', value: 'go', danger: true }] });
+      if (!go) { res.keptReactions = n; res.reactionErrors -= n; }
+      else {
+        let unblocked = false;
+        try {
+          // Assume unblocked as soon as the request leaves: a lost answer must not leave the person unblocked.
+          unblocked = true; unblocked = await removeFriendAPI(blockedUserId, null, isStopped);
+          if (unblocked) {
+            const again = createJobFeed(isStopped); again.push('react', jobs); again.finish();
+            const retry = await runJobs(channel.id, again, { isStopped, hold, onProgress: p => onProgress({ ...p, deleted: res.deleted, found: res.total, errors: res.messageErrors, reactDone: res.reactions + p.reactDone, reactFound: res.reactionsTotal }) });
+            res.reactions += retry.reactions; res.reactionErrors += retry.reactionErrors - n; res.lost = retry.lost;
+          }
+        } catch {} finally {
+          let back = !unblocked;
+          for (let i = 0; i < 4 && !back; i++) { try { back = await blockUserAPI(blockedUserId, null, undefined, true); } catch {} if (!back) await sleep(1500); }
+          if (!back) { res.reblockFailed = true; console.warn(`⚠️ Could not block ${label} (${blockedUserId}) again. Do it manually!`); }
+        }
+        res.cancelled = isStopped();
+      }
     }
-    return { deleted, errors, rateLimits, total, cancelled: stopped(), lastErrorStatus };
+    const unread = !feed.complete && !res.cancelled;
+    return { ...res, unread, errors: res.messageErrors + res.reactionErrors + (unread ? 1 : 0), skipped: feed.complete && !res.cancelled && !res.total && !res.reactionsTotal };
   }
-
-  // `errors > 0` = some of your messages are still there. `unread` = the history could not be read, nothing was deleted.
-  async function cleanChannelMessages(channel, progress, label) {
-    const isCancelled = () => progress?.isCancelled() ?? false;
-    const none = { deleted: 0, total: 0, errors: 0, skipped: false, cancelled: false, lastErrorStatus: 0 };
-    const { msgs, complete, status, cancelled } = await fetchAllMyMessages(channel.id, { isStopped: isCancelled, onWait: ({ waitMs, attempt, max }) => progress?.setRateLimit(waitMs, attempt, max) });
-    if (cancelled) return { ...none, cancelled: true };
-    if (!complete) return { ...none, errors: 1, unread: true, lastErrorStatus: status };
-    if (!msgs.length) return { ...none, skipped: true };
-    progress?.setMode('clean');
-    const res = await deleteMyMessages(channel.id, msgs, { isCancelled, onProgress: (done, total, errors, rateLimits, rateWait) => { if (!progress) return; progress.update(done, total, `🧹 ${label}`, errors); if (rateLimits > 0 && rateWait) progress.setRateLimit(rateWait, 0, 0); else progress.clearRateLimit(); } });
-    return { ...res, total: msgs.length };
-  }
-  const cleanErrorText = res => res.unread ? "couldn't read the whole conversation, nothing was deleted" : `${res.errors} message${res.errors > 1 ? 's' : ''} could not be deleted`;
+  const cleanErrorText = res => {
+    const some = (n, word) => n ? `${n} ${word}${n > 1 ? 's' : ''}` : '';
+    const left = [some(res.messageErrors, 'message'), some(res.reactionErrors, 'reaction')].filter(Boolean).join(' and ');
+    return [res.unread && "couldn't read the whole conversation", left && `${left} could not be deleted`, res.lost && 'connection lost'].filter(Boolean).join(', ');
+  };
   // #endregion network core
 
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -421,14 +514,28 @@ window.__dt_run = async () => {
   async function resolveDMChannel(userId, temp = false) { let id = dmChannelByUserId.get(userId); if (id) { if (!temp) tempChannels.delete(userId); return id; } try { const r = await apiFetch(`${BASE}/users/@me/channels`, { method: 'POST', body: JSON.stringify({ recipient_id: userId }) }); if (r.ok) { const ch = await r.json(); dmChannelByUserId.set(userId, ch.id); if (temp) tempChannels.set(userId, ch.id); return ch.id; } } catch {} return null; }
   async function cleanupTempChannels(force = false) { for (const [uid, ch] of [...tempChannels]) { tempChannels.delete(uid); if (dmChannelByUserId.get(uid) !== ch) continue; if (await closeDMChannel(ch, force)) dmChannelByUserId.delete(uid); } }
   cleanups.push(() => { void cleanupTempChannels(true); });
-  async function closeDMChannel(channelId, force = false) { if (!channelId) return false; try { const r = await apiFetch(`${BASE}/channels/${channelId}`, { method: 'DELETE', force }); if (r.ok || r.status === 404) return true; } catch {} return false; }
+  // No Content-Type: Discord can reject a bodiless DELETE that claims JSON.
+  // If Discord accepted but the row stays in the sidebar, its own "Close DM" button refreshes the display.
+  // Never clicked when the API refused: that would work around the refusal.
+  const dmSidebarRow = channelId => document.querySelector(`a[href="/channels/@me/${channelId}"]`)?.closest('li');
+  async function closeDMChannel(channelId, force = false) {
+    if (!channelId) return false;
+    try {
+      const r = await apiFetch(`${BASE}/channels/${channelId}`, { method: 'DELETE', headers: { Authorization: TOKEN }, force });
+      if (!r.ok && r.status !== 404) { console.warn(`⚠️ Close DM ${channelId}: HTTP ${r.status}`); return false; }
+    } catch { return false; }
+    if (force) return true;
+    for (let i = 0; i < 10 && dmSidebarRow(channelId) && !isDead(); i++) await sleep(150);
+    if (!isDead()) dmSidebarRow(channelId)?.querySelector('[class*="closeButton"], [aria-label="Fermer le MP"], [aria-label="Close DM"]')?.click();
+    return true;
+  }
   async function openDM(userId) { let channelId = await resolveDMChannel(userId); if (!channelId) { window.open(`discord://-/users/${userId}`); return false; } navigateToChannel(channelId); return true; }
 
   async function quickCountMyMessages(channelId) { try { const url = new URL(`${BASE}/channels/${channelId}/messages`); url.searchParams.set("limit", "100"); const r = await apiFetch(url.toString()); if (!r.ok) return 0; return (await r.json()).filter(isMyMessage).length; } catch { return 0; } } // only a hint for the dialogs, the real clean reads everything
 
   // DELETE on a relationship = unfriend / unblock / ignore or cancel a request
   async function removeFriendAPI(id, onWait, isStopped) { const r = await apiFetch(`${BASE}/users/@me/relationships/${id}`, { method: 'DELETE' }, onWait, isStopped); return r.status === 204 || r.status === 200 || r.status === 404; }
-  async function blockUserAPI(id, onWait, isStopped) { const r = await apiFetch(`${BASE}/users/@me/relationships/${id}`, { method: 'PUT', body: JSON.stringify({ type: 2 }) }, onWait, isStopped); return r.ok; }
+  async function blockUserAPI(id, onWait, isStopped, force = false) { const r = await apiFetch(`${BASE}/users/@me/relationships/${id}`, { method: 'PUT', body: JSON.stringify({ type: 2 }), force }, onWait, isStopped); return r.ok; }
   async function acceptRequestAPI(id, onWait, isStopped) { const r = await apiFetch(`${BASE}/users/@me/relationships/${id}`, { method: 'PUT', body: JSON.stringify({}) }, onWait, isStopped); return r.ok; }
   async function leaveGroupAPI(group, silent = true, onWait = null, isStopped = undefined) { try { const r = await apiFetch(`${BASE}/channels/${group.id}${silent ? '?silent=true' : ''}`, { method: "DELETE" }, onWait, isStopped); return r.status === 200 || r.status === 204 || r.status === 404; } catch (e) { console.warn(`Could not leave ${group.name}:`, e.message); return false; } }
   async function leaveGuildAPI(guildId, onWait = null, isStopped = undefined) {
@@ -914,7 +1021,7 @@ window.__dt_run = async () => {
       <div class="dt-badges">${badges}</div>
       <div class="dt-actions">
         <button class="dt-dm" title="Open DM"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="7" y1="17" x2="17" y2="7"/><polyline points="7 7 17 7 17 17"/></svg></button>
-        <button class="dt-cl" title="Clean your messages (click twice)">🧹 Clean</button>
+        <button class="dt-cl" title="Delete your messages + your reactions, then close the DM (click twice)">🧹 Clean + close</button>
         <button class="dt-ab danger dt-bk" title="Block">🚫</button>
         <button class="dt-rm" title="Remove friend (click twice)">🗑 Remove</button>
       </div>
@@ -940,13 +1047,13 @@ window.__dt_run = async () => {
   let _lastFriendsHash = null;
   const renderFriends = (force = false) => { visibleFriends = getVisibleFriends(); const hash = visibleFriends.map(f => f.id + ':' + (selectedFriends.has(f.id) ? '1' : '0')).join(','); if (!force && hash === _lastFriendsHash) { updateFriendFooter(); refreshStatusDots(); return; } _lastFriendsHash = hash; fListEl.innerHTML = visibleFriends.length ? visibleFriends.map(friendRowHtml).join('') : `<div class="dt-empty">${friends.length === 0 ? 'No friends yet.' : 'No friends match the filters.'}</div>`; updateFriendFooter(); refreshStatusDots(); };
 
-  async function cleanDMWithFriend(friend, progress) { const channelId = await resolveDMChannel(friend.id, true); if (!channelId) return { deleted: 0, total: 0, errors: 1, unread: true, cancelled: isDead() }; return await cleanChannelMessages({ id: channelId }, progress, displayName(friend.user)); }
+  async function cleanDMWithFriend(friend, progress) { const channelId = await resolveDMChannel(friend.id, true); if (!channelId) return { deleted: 0, total: 0, errors: 1, unread: true, messageErrors: 0, reactionErrors: 0, cancelled: isDead() }; return await cleanChannelMessages({ id: channelId }, progress, displayName(friend.user)); }
   async function askFriendChoice({ count, totalMsgCount, individualName, targets = '' }) {
     const hasMessages = totalMsgCount === undefined ? count > 0 : totalMsgCount > 0;
     const title = individualName ? `Remove ${individualName}?` : `Remove ${count} friend${count > 1 ? 's' : ''}?`;
     const baseMsg = individualName ? `You're about to permanently remove <b style="color:#fff">${esc(individualName)}</b>.` : `You're about to permanently remove <b style="color:#fff">${count}</b> friend${count > 1 ? 's' : ''}.${targets}`;
     if (!hasMessages) return await choiceDialog({ title, message: `${baseMsg}<br><br><span style="color:#949ba4;font-size:12px">💡 No messages from you.</span><br><br><span style="color:#faa61a">⚠️ Cannot be undone.</span>`, choices: [{ label: 'Cancel', value: null }, { label: '🗑 Remove', value: 'plain', danger: true }] });
-    const msgLine = individualName ? `Also <b style="color:#fff">delete your DM messages</b> (${totalMsgCount ?? count}+)?` : `Also <b style="color:#fff">delete your DM messages</b>?<br><span style="color:#949ba4;font-size:12px">${totalMsgCount} message(s) found.</span>`;
+    const msgLine = individualName ? `Also <b style="color:#fff">delete your DM messages + reactions</b> (${totalMsgCount ?? count}+)?` : `Also <b style="color:#fff">delete your DM messages + reactions</b>?<br><span style="color:#949ba4;font-size:12px">${totalMsgCount} message(s) found.</span>`;
     return await choiceDialog({ title, message: `${baseMsg}<br><br>${msgLine}<br><br><span style="color:#faa61a">⚠️ Cannot be undone.</span>`, choices: [{ label: 'Cancel', value: null }, { label: '🗑 Remove only', value: 'plain' }, { label: '🧹 Clean DMs + remove', value: 'clean', danger: true }] });
   }
   async function removeOneFriend(id, btn, row) {
@@ -971,11 +1078,14 @@ window.__dt_run = async () => {
   async function cleanOneFriendDM(id, btn) {
     if (busy) return; const f = friends.find(x => x.id === id); if (!f) return; const name = displayName(f.user); busy = true;
     if (btn) { btn.classList.add('loading'); btn.textContent = '…'; } statusEl.textContent = `🧹 Cleaning DM with ${name}…`;
-    const wasOpen = dmChannelByUserId.has(id); const progress = createProgressOverlay('clean'); let res = null; try { res = await cleanDMWithFriend(f, progress); } catch {}
+    const progress = createProgressOverlay('clean'); let res = null; try { res = await cleanDMWithFriend(f, progress); } catch {}
     if (res?.skipped) progress.remove(); else progress.finish(res?.deleted ?? 0, res?.total ?? 0, res?.errors ?? 0, res?.cancelled ?? false);
-    if (!wasOpen) { const chId = dmChannelByUserId.get(id); if (chId) { await closeDMChannel(chId); dmChannelByUserId.delete(id); } }
-    busy = false; if (!box.isConnected) return; if (btn?.isConnected) { btn.classList.remove('loading'); btn.textContent = '🧹 Clean'; }
-    let msg; if (res?.cancelled) msg = `⛔ Cancelled.`; else if (res?.errors > 0) msg = `⚠️ ${name}: ${cleanErrorText(res)}`; else if (res?.deleted > 0) msg = `✅ ${res.deleted} deleted.`; else msg = `ℹ️ 0 message.`; updateFriendFooter(msg);
+    // Cancelled or incomplete: the DM stays open so the rest can still be reached.
+    const chId = dmChannelByUserId.get(id); let closed = false;
+    if (chId && res && !res.cancelled && !res.errors) { closed = await closeDMChannel(chId); if (closed) { dmChannelByUserId.delete(id); tempChannels.delete(id); } } else await cleanupTempChannels();
+    if (res?.deleted || closed) logClean(f, res.deleted, closed);
+    busy = false; if (!box.isConnected) return; if (btn?.isConnected) { btn.classList.remove('loading'); btn.textContent = '🧹 Clean + close'; }
+    let msg; if (res?.cancelled) msg = `⛔ Cancelled.`; else if (res?.errors > 0) msg = `⚠️ ${name}: ${cleanErrorText(res)}`; else if (!res) msg = `⚠️ ${name}: failed`; else msg = `${res.deleted || res.reactions ? `✅ ${res.deleted} deleted${res.reactions ? ` · 💔 ${res.reactions} reactions` : ''}` : 'ℹ️ 0 message'}${closed ? ' · DM closed' : ' · ⚠️ DM not closed'}`; updateFriendFooter(msg);
   }
 
   fListEl.addEventListener('click', async e => {
@@ -1031,7 +1141,7 @@ window.__dt_run = async () => {
   async function askGroupChoice({ count, totalMsgCount, individualName, targets = '' }) {
     const found = individualName ? count : totalMsgCount; const title = individualName ? `Leave ${individualName}?` : `Leave ${count} group${count > 1 ? 's' : ''}?`; const baseMsg = individualName ? `You're about to leave <b style="color:#fff">${esc(individualName)}</b>.` : `You're about to leave <b style="color:#fff">${count}</b> group${count > 1 ? 's' : ''}.${targets}`;
     const hint = found > 0 ? `At least <b style="color:#fff">${found}</b> message${found > 1 ? 's' : ''} from you.` : `No message from you among the latest 100.`;
-    return await choiceDialog({ title, message: `${baseMsg}<br><br>Also <b style="color:#fff">delete your messages</b> before leaving?<br><span style="color:#949ba4;font-size:12px">${hint}<br>Must be deleted <i>before</i> leaving.</span><br><br><span style="color:#faa61a">⚠️ Cannot be undone.</span>`, choices: [{ label: 'Cancel', value: null }, { label: '🚪 Leave only', value: 'plain' }, { label: '🧹 Delete + leave', value: 'clean', danger: true }] });
+    return await choiceDialog({ title, message: `${baseMsg}<br><br>Also <b style="color:#fff">delete your messages + reactions</b> before leaving?<br><span style="color:#949ba4;font-size:12px">${hint}<br>Must be deleted <i>before</i> leaving.</span><br><br><span style="color:#faa61a">⚠️ Cannot be undone.</span>`, choices: [{ label: 'Cancel', value: null }, { label: '🚪 Leave only', value: 'plain' }, { label: '🧹 Delete + leave', value: 'clean', danger: true }] });
   }
   async function cleanGroupMessages(group, progress) { return await cleanChannelMessages(group, progress, group.name); }
   async function leaveOneGroupWithChoice(group, silent) {
@@ -1084,7 +1194,7 @@ window.__dt_run = async () => {
   const countLabel = n => n.count >= 0 ? (n.count >= 100 ? '100+' : n.count) : n.scanError ? '?' : '…'; // the scan reads the latest 100 messages
   const notFriendRowHtml = n => {
     const u = n.user; const badges = badgesForNotFriend(n).map(b => `<span class="dt-badge" title="${esc(b.label)}" style="color:${b.color};background:${b.color}20;border:1px solid ${b.color}55">${b.icon}</span>`).join(''); const countTxt = countLabel(n);
-    return `<div class="dt-row ${selectedNotFriends.has(n.id) ? 'sel' : ''}" data-id="${esc(n.id)}"><input type="checkbox" class="dt-cb" aria-label="Select ${esc(displayName(u))}" ${selectedNotFriends.has(n.id) ? 'checked' : ''}>${avatarWithStatus(u, 40)}<div class="dt-info"><div class="dt-name" title="View profile">${esc(displayName(u))}<span>@${esc(u.username)}</span></div><div class="dt-sub">💬 ${countTxt} message(s) from you · Last DM ${n.last ? fmtRelative(n.last) : 'unknown'} · Created ${fmtDate(n.created)}</div></div><div class="dt-badges">${badges}</div><div class="dt-actions"><button class="dt-dm" title="Open DM"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="7" y1="17" x2="17" y2="7"/><polyline points="7 7 17 7 17 17"/></svg></button><button class="dt-ab danger dt-bk" title="${isBlocked(n.id) ? 'Unblock' : 'Block'}">${isBlocked(n.id) ? '🔓' : '🚫'}</button><button class="dt-cl" title="Clean + close (click twice)">🧹 Clean</button></div></div>`;
+    return `<div class="dt-row ${selectedNotFriends.has(n.id) ? 'sel' : ''}" data-id="${esc(n.id)}"><input type="checkbox" class="dt-cb" aria-label="Select ${esc(displayName(u))}" ${selectedNotFriends.has(n.id) ? 'checked' : ''}>${avatarWithStatus(u, 40)}<div class="dt-info"><div class="dt-name" title="View profile">${esc(displayName(u))}<span>@${esc(u.username)}</span></div><div class="dt-sub">💬 ${countTxt} message(s) from you · Last DM ${n.last ? fmtRelative(n.last) : 'unknown'} · Created ${fmtDate(n.created)}</div></div><div class="dt-badges">${badges}</div><div class="dt-actions"><button class="dt-dm" title="Open DM"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="7" y1="17" x2="17" y2="7"/><polyline points="7 7 17 7 17 17"/></svg></button><button class="dt-ab danger dt-bk" title="${isBlocked(n.id) ? 'Unblock' : 'Block'}">${isBlocked(n.id) ? '🔓' : '🚫'}</button><button class="dt-cl" title="Delete your messages + your reactions, then close the DM (click twice)">🧹 Clean + close</button></div></div>`;
   };
   const updateNotFriendsFooter = (msg) => { 
     const sa = $('dt-n-selall'); 
@@ -1130,18 +1240,18 @@ window.__dt_run = async () => {
   }
   function ensureNotFriendsScanned() { if (notFriendsScanState === 'done') { renderNotFriends(); return; } if (notFriendsScanState === 'running') { renderNotFriendsProgress(); return; } scanAllNotFriends(); }
 
-  const logClean = (n, deleted) => pushHistory({ kind: 'clean', target: 'dm', id: n.id, name: null, username: n.user.username, global_name: n.user.global_name || null, avatarUrl: avatarUrl(n.user), at: Date.now(), dmDeleted: deleted });
+  const logClean = (n, deleted, dmClosed = false) => pushHistory({ kind: 'clean', target: 'dm', dmClosed, id: n.id, name: null, username: n.user.username, global_name: n.user.global_name || null, avatarUrl: avatarUrl(n.user), at: Date.now(), dmDeleted: deleted });
   async function cleanOneNotFriend(id, btn) {
     if (busy) return; const n = notFriends.find(x => x.id === id); if (!n) return; const name = displayName(n.user); busy = true; if (btn) { btn.classList.add('loading'); btn.textContent = '…'; } statusEl.textContent = `🧹 Cleaning DM with ${name}…`;
     const progress = createProgressOverlay('clean'); let res = null; try { res = await cleanChannelMessages({ id: n.channelId }, progress, name); } catch {}
     if (res?.skipped) progress.remove(); else progress.finish(res?.deleted ?? 0, res?.total ?? 0, res?.errors ?? 0, res?.cancelled ?? false);
     if (!box.isConnected) { busy = false; return; }
     // Cancelled or incomplete: the DM stays open and listed, otherwise the remaining messages would be out of reach.
-    if (!res || res.cancelled || res.errors > 0) { if (res?.deleted) logClean(n, res.deleted); busy = false; if (btn?.isConnected) { btn.classList.remove('loading'); btn.textContent = '🧹 Clean'; } updateNotFriendsFooter(`${res?.cancelled ? cancelWord() : `⚠️ ${name}: ${res ? cleanErrorText(res) : 'failed'}`} · DM kept open`); return; }
+    if (!res || res.cancelled || res.errors > 0) { if (res?.deleted) logClean(n, res.deleted); busy = false; if (btn?.isConnected) { btn.classList.remove('loading'); btn.textContent = '🧹 Clean + close'; } updateNotFriendsFooter(`${res?.cancelled ? cancelWord() : `⚠️ ${name}: ${res ? cleanErrorText(res) : 'failed'}`} · DM kept open`); return; }
     statusEl.textContent = `👋 Closing DM…`; const closed = await closeDMChannel(n.channelId);
     if (!closed) { if (res.deleted) logClean(n, res.deleted); n.count = 0; busy = false; if (!box.isConnected) return; renderNotFriends(true); updateNotFriendsFooter(`⚠️ ${name}: cleaned, but the DM could not be closed`); return; }
     pushHistory({ kind: 'notfriend', id: n.id, username: n.user.username, global_name: n.user.global_name || null, avatarUrl: avatarUrl(n.user), removedAt: Date.now(), dmDeleted: res?.deleted || 0, dmClosed: closed });
-    notFriends = notFriends.filter(x => x.id !== id); selectedNotFriends.delete(id); dmChannelByUserId.delete(id); busy = false; if (!box.isConnected) return; if (btn?.isConnected) { btn.classList.remove('loading'); btn.textContent = '🧹 Clean'; }
+    notFriends = notFriends.filter(x => x.id !== id); selectedNotFriends.delete(id); dmChannelByUserId.delete(id); busy = false; if (!box.isConnected) return; if (btn?.isConnected) { btn.classList.remove('loading'); btn.textContent = '🧹 Clean + close'; }
     const top = nListEl.scrollTop; renderNotFriends(); nListEl.scrollTop = top; updateNotFriendsFooter(`✅ Done${closed ? ' · Closed' : ''}.`);
   }
 
@@ -1484,7 +1594,7 @@ window.__dt_run = async () => {
   // Every person / conversation / server becomes an "entry" with a kind:
   // friend · dm (non-friend DM) · incoming · outgoing (requests) · blocked · group · server
   const ACTIONS = {
-    clean:    { icon: '🧹', label: 'Clean my messages', kinds: ['friend', 'dm', 'blocked', 'group'], need: e => e.kind !== 'blocked' || !!e.channelId, danger: true, arm: true, mode: 'clean', done: 'cleaned' },
+    clean:    { icon: '🧹', label: 'Clean + close DM', kinds: ['friend', 'dm', 'blocked', 'group'], need: e => e.kind !== 'blocked' || !!e.channelId, danger: true, arm: true, mode: 'clean', done: 'cleaned' },
     close:    { icon: '✕',  label: 'Close DM', kinds: ['dm', 'blocked'], need: e => !!e.channelId, arm: true, mode: 'action', done: 'closed' },
     accept:   { icon: '✓',  label: 'Accept request', kinds: ['incoming'], ok: true, mode: 'action', done: 'accepted' },
     ignore:   { icon: '✕',  label: 'Ignore request', kinds: ['incoming'], danger: true, arm: true, mode: 'action', done: 'ignored' },
@@ -1535,8 +1645,10 @@ window.__dt_run = async () => {
     if (clean || act === 'clean') {
       let ch = openCh();
       if (!ch && e.user) ch = await resolveDMChannel(e.id, true);
-      const r = ch ? await cleanChannelMessages({ id: ch }, progress, e.name) : { deleted: 0, total: 0, errors: 1, unread: true, cancelled: isDead() };
-      res.deleted = r.deleted || 0; res.cleanTotal = r.total || 0; res.cleanErrors = r.errors || 0;
+      const r = ch ? await cleanChannelMessages({ id: ch }, progress, e.name, { blockedUserId: e.kind === 'blocked' ? e.id : null }) : { deleted: 0, total: 0, errors: 1, unread: true, messageErrors: 0, reactionErrors: 0, cancelled: isDead() };
+      res.deleted = r.deleted || 0; res.cleanTotal = r.total || 0; res.cleanErrors = r.errors || 0; res.reactions = r.reactions || 0;
+      if (r.keptReactions) res.msg = `${r.keptReactions} reaction${r.keptReactions > 1 ? 's' : ''} kept`;
+      if (r.reblockFailed) { blocked = blocked.filter(b => b.id !== e.id); res.msg = 'could not block them again, do it manually'; res.cancelled = !!r.cancelled; await cleanupTempChannels(); return res; }
       if (r.cancelled || r.errors) {
         // Messages are left: stop here. Blocking, unfriending or leaving now would put them out of reach.
         res.cancelled = !!r.cancelled; if (!r.cancelled) res.msg = cleanErrorText(r) + (act === 'clean' ? '' : ', nothing else was changed');
@@ -1544,7 +1656,11 @@ window.__dt_run = async () => {
         await cleanupTempChannels(); return res;
       }
       if (e.kind === 'dm') { e.ref.count = 0; e.ref.scanError = false; }
-      if (act === 'clean') { await cleanupTempChannels(); res.ok = true; hist({ kind: 'clean', target: e.kind }); return res; }
+      if (act === 'clean') {
+        let dmClosed = false;
+        if (ch && e.kind !== 'group') { dmClosed = await closeDMChannel(ch); if (dmClosed) dropDM(e.id); else res.msg = [res.msg, 'DM not closed'].filter(Boolean).join(', '); }
+        await cleanupTempChannels(); res.ok = true; hist({ kind: 'clean', target: e.kind, dmClosed }); return res;
+      }
     }
 
     // 2) The action itself
@@ -1616,7 +1732,7 @@ window.__dt_run = async () => {
     else if (n === 1) hint = `No open DM (old messages may still exist, cleaning will check).`;
     const verb = ACTIONS[act].label;
     const extra = act === 'block' ? `<br><span style="color:#949ba4;font-size:12px">Blocking also removes the friendship / request, and they can't DM you anymore. You can unblock later from the All tab.</span>` : '';
-    return await choiceDialog({ title, message: `${hint}${targets}${extra}<br><br>Delete <b style="color:#fff">your messages</b> first? It has to be done <i>before</i>, after that the DM is closed.<br><br><span style="color:#faa61a">⚠️ Message deletion cannot be undone.</span>`, choices: [{ label: 'Cancel', value: null }, { label: `${ACTIONS[act].icon} ${verb} only`, value: 'plain', danger: act !== 'unblock' }, { label: `🧹 Clean DMs + ${verb.toLowerCase()}`, value: 'clean', danger: true }] });
+    return await choiceDialog({ title, message: `${hint}${targets}${extra}<br><br>Delete <b style="color:#fff">your messages + your reactions</b> first? It has to be done <i>before</i>, after that the DM is closed.<br><br><span style="color:#faa61a">⚠️ Message deletion cannot be undone.</span>`, choices: [{ label: 'Cancel', value: null }, { label: `${ACTIONS[act].icon} ${verb} only`, value: 'plain', danger: act !== 'unblock' }, { label: `🧹 Clean DMs + ${verb.toLowerCase()}`, value: 'clean', danger: true }] });
   }
 
   // One entry, triggered from a row button
@@ -1636,7 +1752,7 @@ window.__dt_run = async () => {
     if (progress) { if (!res.cleanTotal && !res.cancelled) progress.remove(); else progress.finish(res.deleted, res.cleanTotal, res.cleanErrors, res.cancelled); }
     busy = false; if (res.ok) selectedAll.delete(e.key);
     if (!box.isConnected) return;
-    refreshAfterChange(res.cancelled || authLost ? cancelWord() : res.ok ? `✅ ${e.name} ${ACTIONS[act].done}${res.deleted ? ` · 🧹 ${res.deleted} msg` : ''}` : `⚠️ ${e.name}: ${res.msg}`);
+    refreshAfterChange(res.cancelled || authLost ? cancelWord() : res.ok ? `✅ ${e.name} ${ACTIONS[act].done}${res.deleted ? ` · 🧹 ${res.deleted} msg` : ''}${res.reactions ? ` · 💔 ${res.reactions} reactions` : ''}${res.msg ? ` · ⚠️ ${res.msg}` : ''}` : `⚠️ ${e.name}: ${res.msg}`);
   }
 
   // Many entries, same action
@@ -1744,7 +1860,7 @@ window.__dt_run = async () => {
     else av = e.ref.icon ? `<img class="dt-av" loading="lazy" src="${esc(serverIconUrl(e.ref))}">` : `<div class="dt-av dt-av-ph" style="background:linear-gradient(135deg,#5865f2,#4752c4)">${esc((e.name[0] || '?').toUpperCase())}</div>`;
     const extra = e.user ? [isNewAccount(e) ? `<span class="dt-badge" title="New account" style="color:#5865f2;background:#5865f220;border:1px solid #5865f255">🆕</span>` : '', !e.user.avatar ? `<span class="dt-badge" title="No avatar" style="color:#b5bac1;background:#b5bac120;border:1px solid #b5bac155">👻</span>` : ''].join('') : '';
     const openBtn = (e.user || e.kind === 'group' || e.kind === 'server') ? `<button class="dt-ab" data-act="open" title="${e.user ? 'Open DM' : 'Open'}"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="7" y1="17" x2="17" y2="7"/><polyline points="7 7 17 7 17 17"/></svg></button>` : '';
-    const btns = (ROW_ACTIONS[e.kind] || []).filter(act => supports(e, act)).map(act => { const a = ACTIONS[act]; return `<button class="dt-ab ${a.danger ? 'danger' : ''} ${a.ok ? 'ok' : ''}" data-act="${act}" title="${esc(a.label)}${a.arm ? ' (click twice)' : ''}">${a.icon}</button>`; }).join('');
+    const btns = (ROW_ACTIONS[e.kind] || []).filter(act => supports(e, act)).map(act => { const a = ACTIONS[act]; return `<button class="dt-ab ${a.danger ? 'danger' : ''} ${a.ok ? 'ok' : ''}" data-act="${act}" title="${esc(act === 'clean' && e.kind === 'group' ? 'Clean my messages (group stays)' : a.label)}${a.arm ? ' (click twice)' : ''}">${a.icon}</button>`; }).join('');
     return `<div class="dt-row ${sel ? 'sel' : ''}" data-key="${esc(e.key)}"><input type="checkbox" class="dt-cb" aria-label="Select ${esc(e.name)}" ${sel ? 'checked' : ''}>${av}<div class="dt-info"><div class="dt-name" title="${e.user ? 'View profile' : 'Open'}">${esc(e.name)}${e.user ? `<span>@${esc(e.user.username)}</span>` : ''}</div><div class="dt-sub">${allSubLine(e)}</div></div><div class="dt-badges">${extra}<span class="dt-kind" style="color:${km.color};background:${km.color}1f;border-color:${km.color}55">${km.icon} ${km.label}</span></div><div class="dt-actions">${openBtn}${btns}</div></div>`;
   };
   function updateAllFooter(msg) {
@@ -1895,7 +2011,7 @@ window.__dt_run = async () => {
 
   async function bulkCleanNotFriends() {
     if (!selectedNotFriends.size) return; const targets = notFriends.filter(n => selectedNotFriends.has(n.id)), n = targets.length;
-    const v = await choiceDialog({ title: `Clean ${n} DM(s)?`, message: `Delete your messages and <b>close</b> them.${targetsHtml(targets.map(x => displayName(x.user)), n - visibleNotFriends.filter(x => selectedNotFriends.has(x.id)).length)}<br><br><span style="color:#faa61a">⚠️ Cannot be undone.</span>`, choices: [{ label: 'Cancel', value: null }, { label: '🧹 Clean + close', value: 'go', danger: true }] }); if (v !== 'go') return;
+    const v = await choiceDialog({ title: `Clean ${n} DM(s)?`, message: `Delete your messages + reactions and <b>close</b> them.${targetsHtml(targets.map(x => displayName(x.user)), n - visibleNotFriends.filter(x => selectedNotFriends.has(x.id)).length)}<br><br><span style="color:#faa61a">⚠️ Cannot be undone.</span>`, choices: [{ label: 'Cancel', value: null }, { label: '🧹 Clean + close', value: 'go', danger: true }] }); if (v !== 'go') return;
     busy = true; delBtn.disabled = true; const progress = createProgressOverlay('clean'); progress.setGlobal(0, n, '', 0);
     let ok = 0, errors = 0, msgsDeleted = 0, closedCount = 0, cancelledMidway = false;
     for (const nf of targets) {
@@ -1979,7 +2095,7 @@ window.__dt_run = async () => {
     }
   })();
 
-  console.log('%c✅ Discord Tools v1.5.2 ready · All tab + block / unblock', 'color:green;font-weight:bold;font-size:16px');
+  console.log('%c✅ Discord Tools v1.6.1 ready · fast wipe + reactions + auto-close DMs', 'color:green;font-weight:bold;font-size:16px');
 };
 
 // Entry point: a failed start is reported and leaves nothing on the page.

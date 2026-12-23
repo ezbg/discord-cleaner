@@ -6,7 +6,7 @@
 
 A userscript that adds a native-looking panel right inside Discord Web.
 
-![Version](https://img.shields.io/badge/version-1.5.2-5865f2?style=flat-square)
+![Version](https://img.shields.io/badge/version-1.6.1-5865f2?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-Discord%20Web-5865f2?style=flat-square)
 ![Language](https://img.shields.io/badge/language-JavaScript-f7df1e?style=flat-square)
 
@@ -47,7 +47,9 @@ A userscript that adds a native-looking panel right inside Discord Web.
 - **No ghost DMs**: DMs the script opens just to count or delete messages are closed again afterwards.
 - **Native look** — same fonts, colors, hover states as Discord.
 - **Live presence** — 🟢 🟡 🔴 ⚫ refreshed every 15s on each avatar.
-- **Smart rate-limiting** — adaptive delays, waits as long as Discord asks on `429`s.
+- **Fast message wipe**: paced on Discord's own rate-limit headers, up to 3 message deletes and 2 reaction removals in flight, and it starts while the history is still loading. Live speed and ETA. A `429` pauses every request of the wipe for as long as Discord asks.
+- **Reactions too**: cleaning also removes your reactions on other people's messages. With someone you blocked, Discord refuses it: the script asks before unblocking them for a moment, then blocks them again.
+- **Cleaned DMs get closed**, but only once everything was read and deleted.
 - **Real-time feedback** — progress bars, per-conversation counters.
 - **Zero dependencies** — pure vanilla JS, no build step.
 
@@ -71,7 +73,7 @@ A userscript that adds a native-looking panel right inside Discord Web.
 
 **Chips:** All · 🆕 New · 👻 No avatar · 🌱 Fresh · ⏳ Long-time · 🟢🟡🔴⚫ Status
 **Sort:** date added · name · account created · last DM
-**Per row:** Open DM · 🧹 Clean · 🗑 Remove (click twice)
+**Per row:** Open DM · 🧹 Clean + close · 🗑 Remove (click twice)
 **Bulk:** remove + optional DM wipe, auto-close chat
 
 </details>
@@ -140,7 +142,7 @@ Filter by type · search by name/ID · stats bar · 🗑 Clear
 ## ❓ FAQ
 
 **Will I get banned?**
-Automating a user account is against Discord's Terms of Service, so the risk is never zero. The script uses Discord's own API with human-like pacing and backs off on every `429`, which keeps it low in practice. Avoid blocking or unfriending hundreds of people in one go. Bulk actions are permanent.
+Automating a user account is against Discord's Terms of Service, so the risk is never zero. The script uses Discord's own API at the pace its rate-limit headers allow and waits on every `429`, but a fast wipe is still visible automation. Avoid blocking or unfriending hundreds of people in one go. Bulk actions are permanent.
 
 **Where is my data stored?**
 - Preferences → `localStorage`
