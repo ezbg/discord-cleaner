@@ -6,7 +6,7 @@
 
 A userscript that adds a native-looking panel right inside Discord Web.
 
-![Version](https://img.shields.io/badge/version-1.6.0-5865f2?style=flat-square)
+![Version](https://img.shields.io/badge/version-1.6.1-5865f2?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-Discord%20Web-5865f2?style=flat-square)
 ![Language](https://img.shields.io/badge/language-JavaScript-f7df1e?style=flat-square)
 
@@ -41,12 +41,15 @@ A userscript that adds a native-looking panel right inside Discord Web.
 ### Why it feels good
 
 - **Block / unblock** anyone, accept / ignore / cancel friend requests.
-- **"Clean first" option** on unfriend and block: your messages are deleted *before* the DM is closed.
+- **"Clean first" option** on unfriend and block: your messages are deleted *before* the DM is closed. If some can't be deleted, the DM, friend or group is left as is, or you get asked first.
 - **💾 Export**: JSON backup of friends, blocked users, requests, DMs, groups and servers before you clean up.
+- **Cancel really cancels**: no new request after a click on Cancel, on ✕ or on a second paste, even in the middle of a rate limit.
 - **No ghost DMs**: DMs the script opens just to count or delete messages are closed again afterwards.
 - **Native look** — same fonts, colors, hover states as Discord.
 - **Live presence** — 🟢 🟡 🔴 ⚫ refreshed every 15s on each avatar.
-- **Fast message wipe** — paced on Discord's own rate-limit headers (no fixed delay), up to 3 deletes in flight, deletion starts while history is still loading, live speed + ETA.
+- **Fast message wipe**: paced on Discord's own rate-limit headers, up to 3 message deletes and 2 reaction removals in flight, and it starts while the history is still loading. Live speed and ETA. A `429` pauses every request of the wipe for as long as Discord asks.
+- **Reactions too**: cleaning also removes your reactions on other people's messages. With someone you blocked, Discord refuses it: the script asks before unblocking them for a moment, then blocks them again.
+- **Cleaned DMs get closed**, but only once everything was read and deleted.
 - **Real-time feedback** — progress bars, per-conversation counters.
 - **Zero dependencies** — pure vanilla JS, no build step.
 
@@ -70,7 +73,7 @@ A userscript that adds a native-looking panel right inside Discord Web.
 
 **Chips:** All · 🆕 New · 👻 No avatar · 🌱 Fresh · ⏳ Long-time · 🟢🟡🔴⚫ Status
 **Sort:** date added · name · account created · last DM
-**Per row:** Open DM · 🧹 Clean · 🗑 Remove (double-click to arm)
+**Per row:** Open DM · 🧹 Clean + close · 🗑 Remove (click twice)
 **Bulk:** remove + optional DM wipe, auto-close chat
 
 </details>
@@ -107,7 +110,7 @@ Auto-scans every non-friend DM on load (4 workers) to count your messages.
 
 Listed in your real Discord sidebar order.
 **Chips:** All · 👑 Owned · 🔕 Muted · 🔔 Unmuted · 🆕 Recent · ⏳ Old
-**Per row:** 🔕/🔔 Mute (15m/1h/8h/24h/Forever) · ⚙️ Settings · Open · 🚪 Leave (double-click)
+**Per row:** 🔕/🔔 Mute (15m/1h/8h/24h/Forever) · ⚙️ Settings · Open · 🚪 Leave (click twice)
 **Bulk:** Settings · Mute · Unmute · Leave
 **🔄 Rescan** refreshes muted/notification state
 
@@ -139,12 +142,15 @@ Filter by type · search by name/ID · stats bar · 🗑 Clear
 ## ❓ FAQ
 
 **Will I get banned?**
-Automating a user account is against Discord's Terms of Service, so the risk is never zero. The script uses Discord's own API with human-like pacing and backs off on every `429`, which keeps it low in practice. Avoid blocking or unfriending hundreds of people in one go. Bulk actions are permanent.
+Automating a user account is against Discord's Terms of Service, so the risk is never zero. The script uses Discord's own API at the pace its rate-limit headers allow and waits on every `429`, but a fast wipe is still visible automation. Avoid blocking or unfriending hundreds of people in one go. Bulk actions are permanent.
 
 **Where is my data stored?**
 - Preferences → `localStorage`
-- History → `window.name` (cleared when you close the tab)
+- History → `window.name` (cleared when you close the tab; a site opened later in that same tab may be able to read it)
 - Server settings cache → `localStorage`
+
+**How do I run the tests?**
+`node --test` in the project folder (Node 22, nothing to install). They cover the deletion core against a fake API.
 
 **Can I undo?**
 Blocking can be undone (🔓 Unblock in the All tab). Removing a friend, leaving a group/server, or deleting messages is **permanent**, so hit 💾 Export first.
@@ -152,8 +158,8 @@ Blocking can be undone (🔓 Unblock in the All tab). Removing a friend, leaving
 **Why are server mute states sometimes wrong at first?**
 Discord's webpack store is obfuscated. The script reads real values via the API, caches them, and offers a **🔄 Rescan**.
 
-**Why the "double-click to arm" on buttons?**
-To prevent accidental destructive clicks — first click arms (`⚠ sure?`), second confirms.
+**Why do some buttons need two clicks?**
+To prevent accidental destructive clicks — first click arms (`⚠ sure?`), second confirms. A quick double-click only arms.
 
 ---
 
